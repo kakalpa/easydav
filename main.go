@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"easydav/internal/config"
 	"easydav/internal/davserver"
 	"easydav/internal/netinfo"
+	"easydav/internal/service"
 	"easydav/internal/ui"
 )
 
@@ -30,12 +32,23 @@ func main() {
 	autoStartFlag := flag.Bool("autostart", false, "Immediately start the WebDAV server on launch")
 	noBrowserFlag := flag.Bool("no-browser", false, "Do not automatically open the Control Panel in a browser")
 	configFlag := flag.String("config", "", "Custom path to config.json")
+	serviceFlag := flag.String("service", "", "Manage background service: install, uninstall, status, start, stop, restart")
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
 	if *versionFlag {
 		fmt.Printf("EasyDAV %s\n", Version)
 		return
+	}
+
+	// Support both `easydav service <action>` and `easydav --service <action>` (and flags after `service <action>`).
+	serviceAction := strings.TrimSpace(*serviceFlag)
+	if serviceAction == "" && flag.NArg() >= 1 && flag.Arg(0) == "service" {
+		if flag.NArg() < 2 {
+			printServiceUsage()
+			os.Exit(1)
+		}
+		serviceAction = strings.TrimSpace(flag.Arg(1))
 	}
 
 	cfgPath := *configFlag
@@ -72,6 +85,12 @@ func main() {
 		_ = config.Save(cfgPath, cfg)
 	}
 
+	svcMgr := service.NewManager()
+	if serviceAction != "" {
+		runServiceCommand(svcMgr, serviceAction, cfg, cfgPath, *uiPortFlag)
+		return
+	}
+
 	uiAssets, err := ui.Assets()
 	if err != nil {
 		log.Fatalf("EasyDAV: embedded UI assets error: %v", err)
@@ -93,6 +112,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("EasyDAV: failed to start Control Panel listener: %v", err)
 	}
+	adminSrv.SetServiceManager(svcMgr, *uiPortFlag)
 
 	uiURL := fmt.Sprintf("http://127.0.0.1:%d", actualPort)
 	httpSrv := &http.Server{
@@ -130,4 +150,75 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(ctx)
+}
+
+func printServiceUsage() {
+	fmt.Println("Usage: easydav [flags] service <install|uninstall|status|start|stop|restart>")
+	fmt.Println("   or: easydav --service <install|uninstall|status|start|stop|restart>")
+}
+
+func runServiceCommand(mgr *service.Manager, action string, cfg *config.Config, cfgPath string, uiPort int) {
+	switch strings.ToLower(action) {
+	case "install":
+		cfg.AutoStart = true
+		_ = config.Save(cfgPath, cfg)
+		st, err := mgr.Install(service.Options{
+			ConfigPath: cfgPath,
+			UIPort:     uiPort,
+			StartNow:   true,
+		})
+		if err != nil {
+			log.Fatalf("EasyDAV service install failed: %v", err)
+		}
+		fmt.Printf("EasyDAV background service installed (%s)\n", st.Backend)
+		if st.ConfigFile != "" {
+			fmt.Printf("  Service file:  %s\n", st.ConfigFile)
+		}
+		fmt.Printf("  Control Panel: http://127.0.0.1:%d\n", uiPort)
+		fmt.Printf("  Status:        %s\n", st.Detail)
+
+	case "uninstall", "remove":
+		st, err := mgr.Uninstall()
+		if err != nil {
+			log.Fatalf("EasyDAV service uninstall failed: %v", err)
+		}
+		fmt.Printf("EasyDAV background service uninstalled (%s)\n", st.Backend)
+
+	case "status":
+		st := mgr.Status()
+		fmt.Printf("Backend:      %s\n", st.Backend)
+		fmt.Printf("Installed:    %v\n", st.Installed)
+		fmt.Printf("Running:      %v\n", st.Running)
+		if st.ConfigFile != "" {
+			fmt.Printf("Service file: %s\n", st.ConfigFile)
+		}
+		if st.Detail != "" {
+			fmt.Printf("Detail:       %s\n", st.Detail)
+		}
+
+	case "start":
+		st, err := mgr.Start()
+		if err != nil {
+			log.Fatalf("EasyDAV service start failed: %v", err)
+		}
+		fmt.Printf("EasyDAV service started (%s): %s\n", st.Backend, st.Detail)
+
+	case "stop":
+		st, err := mgr.Stop()
+		if err != nil {
+			log.Fatalf("EasyDAV service stop failed: %v", err)
+		}
+		fmt.Printf("EasyDAV service stopped (%s): %s\n", st.Backend, st.Detail)
+
+	case "restart":
+		st, err := mgr.Restart()
+		if err != nil {
+			log.Fatalf("EasyDAV service restart failed: %v", err)
+		}
+		fmt.Printf("EasyDAV service restarted (%s): %s\n", st.Backend, st.Detail)
+
+	default:
+		printServiceUsage()
+		os.Exit(1)
+	}
 }

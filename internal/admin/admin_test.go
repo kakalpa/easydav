@@ -2,6 +2,7 @@ package admin_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"mime/multipart"
@@ -16,6 +17,7 @@ import (
 	"easydav/internal/admin"
 	"easydav/internal/config"
 	"easydav/internal/davserver"
+	"easydav/internal/service"
 	"easydav/internal/ui"
 )
 
@@ -313,5 +315,61 @@ func TestAdminTLSGenerateAndConfigExportImport(t *testing.T) {
 	resp, _ = doJSON(t, http.MethodDelete, ts.URL+"/api/logs", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE /api/logs failed: %d", resp.StatusCode)
+	}
+}
+
+type noopRunner struct{}
+
+func (noopRunner) Run(_ context.Context, _ string, _ ...string) (string, error) { return "", nil }
+func (noopRunner) LookPath(_ string) (string, error)                             { return "", os.ErrNotExist }
+
+func TestAdminServiceEndpoints(t *testing.T) {
+	dir := t.TempDir()
+	sharedDir := filepath.Join(dir, "shared")
+	_ = os.MkdirAll(sharedDir, 0o755)
+	cfg := config.Default()
+	cfg.SharedDir = sharedDir
+	assets, err := ui.Assets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := davserver.NewManager(assets)
+	srv := admin.NewServer(cfg, filepath.Join(dir, "config.json"), mgr, assets, "1.0.0-test")
+	// Inject isolated fake home + noopRunner so tests never touch host OS services.
+	svcMgr := service.NewManagerWithDeps("linux", t.TempDir(), noopRunner{})
+	srv.SetServiceManager(svcMgr, 8080)
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	resp, data := doJSON(t, http.MethodGet, ts.URL+"/api/service/status", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/service/status failed: %d", resp.StatusCode)
+	}
+	svcMap := data["service"].(map[string]any)
+	if svcMap["installed"] != false {
+		t.Fatalf("expected installed=false initially, got %+v", svcMap)
+	}
+
+	resp, data = doJSON(t, http.MethodPost, ts.URL+"/api/service/install", map[string]any{"start_now": false})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/service/install failed: %d %+v", resp.StatusCode, data)
+	}
+	svcMap = data["service"].(map[string]any)
+	if svcMap["installed"] != true {
+		t.Fatalf("expected installed=true after install, got %+v", svcMap)
+	}
+	cfgMap := data["config"].(map[string]any)
+	if cfgMap["auto_start"] != true {
+		t.Fatalf("expected auto_start=true after service install, got %+v", cfgMap)
+	}
+
+	resp, data = doJSON(t, http.MethodPost, ts.URL+"/api/service/uninstall", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/service/uninstall failed: %d %+v", resp.StatusCode, data)
+	}
+	svcMap = data["service"].(map[string]any)
+	if svcMap["installed"] != false {
+		t.Fatalf("expected installed=false after uninstall, got %+v", svcMap)
 	}
 }

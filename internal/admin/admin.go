@@ -19,18 +19,21 @@ import (
 	"easydav/internal/davserver"
 	"easydav/internal/filesvc"
 	"easydav/internal/netinfo"
+	"easydav/internal/service"
 	"easydav/internal/tlsgen"
 )
 
 // Server handles the local-only Control Panel UI & REST API.
 type Server struct {
-	mu         sync.RWMutex
-	cfg        *config.Config
-	cfgPath    string
-	dav        *davserver.Manager
-	uiFS       fs.FS
-	version    string
-	mux        *http.ServeMux
+	mu      sync.RWMutex
+	cfg     *config.Config
+	cfgPath string
+	dav     *davserver.Manager
+	svc     *service.Manager
+	uiPort  int
+	uiFS    fs.FS
+	version string
+	mux     *http.ServeMux
 }
 
 // NewServer constructs a Control Panel HTTP server.
@@ -39,12 +42,26 @@ func NewServer(cfg *config.Config, cfgPath string, dav *davserver.Manager, uiFS 
 		cfg:     cfg,
 		cfgPath: cfgPath,
 		dav:     dav,
+		svc:     service.NewManager(),
+		uiPort:  8080,
 		uiFS:    uiFS,
 		version: version,
 		mux:     http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetServiceManager overrides the service manager and configured Control Panel port.
+func (s *Server) SetServiceManager(mgr *service.Manager, uiPort int) {
+	s.mu.Lock()
+	if mgr != nil {
+		s.svc = mgr
+	}
+	if uiPort > 0 && uiPort <= 65535 {
+		s.uiPort = uiPort
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -74,6 +91,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/files/rename", s.handleFilesRename)
 	s.mux.HandleFunc("/api/files/delete", s.handleFilesDelete)
 	s.mux.HandleFunc("/api/tls/generate", s.handleTLSGenerate)
+	s.mux.HandleFunc("/api/service/status", s.handleServiceStatus)
+	s.mux.HandleFunc("/api/service/install", s.handleServiceInstall)
+	s.mux.HandleFunc("/api/service/uninstall", s.handleServiceUninstall)
+	s.mux.HandleFunc("/api/service/start", s.handleServiceStart)
+	s.mux.HandleFunc("/api/service/stop", s.handleServiceStop)
+	s.mux.HandleFunc("/api/service/restart", s.handleServiceRestart)
 	s.mux.HandleFunc("/api/logs", s.handleLogs)
 	s.mux.HandleFunc("/api/logs/stream", s.handleLogsStream)
 	s.mux.HandleFunc("/", s.handleUI)
@@ -118,6 +141,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":     s.dav.Status(cfg),
 		"config":     cfg.ToPublic(),
+		"service":    s.serviceManager().Status(),
 		"interfaces": netinfo.ListLocalIPs(),
 		"platform": map[string]string{
 			"os":          runtime.GOOS,
@@ -907,6 +931,113 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 		"config": snap.ToPublic(),
 		"status": s.dav.Status(snap),
 	})
+}
+
+func (s *Server) serviceManager() *service.Manager {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.svc
+}
+
+func (s *Server) handleServiceStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service": s.serviceManager().Status(),
+	})
+}
+
+func (s *Server) handleServiceInstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		StartNow bool `json:"start_now"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	// Enable auto_start in config so the background service automatically starts sharing files.
+	s.mu.Lock()
+	next := s.cfg.Clone()
+	next.AutoStart = true
+	if err := config.Save(s.cfgPath, next); err == nil {
+		s.cfg = next
+	}
+	uiPort := s.uiPort
+	svcMgr := s.svc
+	snap := s.cfg.Clone()
+	s.mu.Unlock()
+
+	st, err := svcMgr.Install(service.Options{
+		ConfigPath: s.cfgPath,
+		UIPort:     uiPort,
+		StartNow:   req.StartNow,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service": st,
+		"config":  snap.ToPublic(),
+	})
+}
+
+func (s *Server) handleServiceUninstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	st, err := s.serviceManager().Uninstall()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service": st,
+	})
+}
+
+func (s *Server) handleServiceStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	st, err := s.serviceManager().Start()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"service": st})
+}
+
+func (s *Server) handleServiceStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	st, err := s.serviceManager().Stop()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"service": st})
+}
+
+func (s *Server) handleServiceRestart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	st, err := s.serviceManager().Restart()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"service": st})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

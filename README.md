@@ -49,8 +49,30 @@ EasyDAV starts the local Control Panel (default `http://127.0.0.1:8080`, automat
 --autostart         Immediately start the WebDAV server on launch
 --no-browser        Do not automatically open a browser window
 --config <path>     Custom path to config.json
+--service <action>  Manage background service: install, uninstall, status, start, stop, restart
 --version           Print version and exit
 ```
+
+### Install as a Background Service (Optional)
+
+You can install EasyDAV as a user-level background service (no `sudo` or Administrator privileges needed) either with **one click in the Control Panel UI** (*Run in Background* card) or from the command line:
+
+```bash
+# Install and start in the background (auto-starts on login)
+./easydav service install
+
+# Check status, start/stop, or uninstall
+./easydav service status
+./easydav service stop
+./easydav service start
+./easydav service uninstall
+```
+
+| OS | Native Service Backend |
+| --- | --- |
+| **Linux** | `systemd --user` (`~/.config/systemd/user/easydav.service`) with automatic fallback to XDG Autostart (`~/.config/autostart/easydav.desktop`) |
+| **macOS** | `launchd` LaunchAgent (`~/Library/LaunchAgents/io.easydav.agent.plist`) |
+| **Windows** | Windows Task Scheduler user logon task (`\EasyDAV`, limited user privileges) |
 
 ## Building from Source
 

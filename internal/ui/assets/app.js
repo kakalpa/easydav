@@ -8,6 +8,7 @@
     qrMode: "browser",
     status: null,
     config: null,
+    service: null,
     interfaces: [],
     platform: null,
     simpleAuthEnabled: false,
@@ -205,6 +206,7 @@
       const data = await api("/api/status");
       state.status = data.status;
       state.config = data.config;
+      state.service = data.service || null;
       state.interfaces = data.interfaces || [];
       state.platform = data.platform;
       renderAll();
@@ -295,8 +297,83 @@
 
     // URLs & QR
     $("davUrlText").textContent = st.urls.primary_dav;
+    renderServiceUI();
     renderQR();
     renderGuides();
+  }
+
+  function renderServiceUI() {
+    const svc = state.service;
+    if (!svc) return;
+
+    const badgeText = !svc.supported
+      ? "Unsupported"
+      : svc.running
+      ? "Running in Background"
+      : svc.installed
+      ? "Installed · Starts at Login"
+      : "Not Installed";
+    const badgeClass = !svc.supported
+      ? "badge badge-neutral"
+      : svc.running
+      ? "badge badge-ok"
+      : svc.installed
+      ? "badge badge-info"
+      : "badge badge-neutral";
+
+    // Simple Mode card
+    const sBadge = $("simpleServiceBadge");
+    sBadge.textContent = badgeText;
+    sBadge.className = badgeClass;
+    $("simpleServiceMeta").textContent = svc.installed
+      ? `${svc.backend} · ${svc.detail}`
+      : `Uses ${svc.backend} — no administrator password required.`;
+    $("btnSimpleInstallService").textContent = svc.installed ? "Reinstall Service" : "Install as Service";
+    $("btnSimpleInstallService").disabled = !svc.supported;
+    $("btnSimpleUninstallService").classList.toggle("hidden", !svc.installed);
+
+    // Advanced Mode card
+    const aBadge = $("advServiceBadge");
+    aBadge.textContent = badgeText;
+    aBadge.className = badgeClass;
+    $("advServiceBackend").textContent = svc.backend || "—";
+    $("advServiceFile").textContent = svc.config_file || "—";
+    $("advServiceDetail").textContent = svc.detail || "";
+    $("btnAdvInstallService").disabled = !svc.supported;
+    $("btnAdvUninstallService").classList.toggle("hidden", !svc.installed);
+    $("advServiceCliCmd").textContent = svc.installed
+      ? "easydav service status"
+      : "easydav service install";
+  }
+
+  async function installBackgroundService() {
+    try {
+      const data = await api("/api/service/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ start_now: false }),
+      });
+      state.service = data.service;
+      if (data.config) state.config = data.config;
+      renderAll();
+      toast("Background service installed! EasyDAV will now start automatically at login.", "success");
+    } catch (err) {
+      toast("Service install failed: " + err.message, "error");
+    }
+  }
+
+  async function uninstallBackgroundService() {
+    if (!confirm("Remove the EasyDAV background service? Your shared files and settings will not be deleted.")) {
+      return;
+    }
+    try {
+      const data = await api("/api/service/uninstall", { method: "POST" });
+      state.service = data.service;
+      renderAll();
+      toast("Background service uninstalled.", "success");
+    } catch (err) {
+      toast("Service uninstall failed: " + err.message, "error");
+    }
   }
 
   function populateHostDropdown(currentHost) {
@@ -1089,6 +1166,25 @@
       } catch (err) {
         toast(err.message, "error");
       }
+    });
+
+    // Background Service controls (Simple + Advanced)
+    $("btnSimpleInstallService").addEventListener("click", installBackgroundService);
+    $("btnSimpleUninstallService").addEventListener("click", uninstallBackgroundService);
+    $("btnAdvInstallService").addEventListener("click", installBackgroundService);
+    $("btnAdvUninstallService").addEventListener("click", uninstallBackgroundService);
+    $("btnAdvRefreshService").addEventListener("click", async () => {
+      try {
+        const data = await api("/api/service/status");
+        state.service = data.service;
+        renderServiceUI();
+        toast("Service status refreshed", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("btnCopyServiceCli").addEventListener("click", () => {
+      copyText($("advServiceCliCmd").textContent, "CLI command copied");
     });
 
     // Import config

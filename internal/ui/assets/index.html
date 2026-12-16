@@ -183,6 +183,23 @@
             </div>
           </div>
 
+          <!-- Optional Background Service Card (Simple Mode) -->
+          <div class="card simple-only" id="cardSimpleService">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">⚡ Run in Background <span class="badge badge-neutral" id="simpleServiceBadge">Not Installed</span></h2>
+                <p class="card-desc" id="simpleServiceDesc">Optional: install EasyDAV as a background service so sharing starts automatically when you sign in — no terminal window needed.</p>
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+              <span class="small muted" id="simpleServiceMeta">No administrator password required.</span>
+              <div style="display: flex; gap: 8px;">
+                <button type="button" class="btn btn-primary" id="btnSimpleInstallService">Install as Service</button>
+                <button type="button" class="btn btn-danger hidden" id="btnSimpleUninstallService">Uninstall Service</button>
+              </div>
+            </div>
+          </div>
+
           <!-- Advanced Mode: Multi-User Management Card -->
           <div class="card advanced-only hidden" id="cardAdvancedUsers">
             <div class="card-header">
@@ -462,6 +479,29 @@
               <button type="button" class="btn btn-primary" id="btnSaveTLS">Save TLS Settings</button>
             </div>
             <div class="field-hint">One-click self-signed certificates automatically include <code>localhost</code> and your current LAN IP addresses.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Background Service <span class="badge badge-neutral" id="advServiceBadge">Checking…</span></h2>
+                <p class="card-desc">Install EasyDAV as a native user-level background service (no root or administrator privileges required).</p>
+              </div>
+              <button type="button" class="btn btn-sm" id="btnAdvRefreshService">Refresh</button>
+            </div>
+            <div class="field small">
+              <div><strong>Backend:</strong> <span id="advServiceBackend">—</span></div>
+              <div style="margin-top: 4px;"><strong>Service file:</strong> <code id="advServiceFile">—</code></div>
+              <div class="muted" style="margin-top: 6px;" id="advServiceDetail"></div>
+            </div>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px;">
+              <button type="button" class="btn btn-primary" id="btnAdvInstallService">Install / Update Service</button>
+              <button type="button" class="btn btn-danger hidden" id="btnAdvUninstallService">Uninstall Service</button>
+            </div>
+            <div class="code-block" style="margin-top: 12px;">
+              <code id="advServiceCliCmd">easydav service install</code>
+              <button type="button" class="btn btn-sm" id="btnCopyServiceCli">Copy CLI</button>
+            </div>
           </div>
 
           <div class="card">
