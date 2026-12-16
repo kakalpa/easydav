@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EasyDAV — Shared Files</title>
+  <link rel="stylesheet" href="/_ui/assets/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/>
+            <path d="M12 12v9"/>
+            <path d="m8 17 4-5 4 5"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">EasyDAV Shared Files</div>
+          <div class="brand-sub" id="shareSubtitle">Web File Browser</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <span class="badge badge-info" id="shareRoleBadge">Loading…</span>
+        <button type="button" class="btn btn-icon btn-ghost" id="btnTheme" title="Toggle theme" aria-label="Toggle theme">
+          <span id="themeIcon">🌙</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="card">
+      <div class="fb-toolbar">
+        <div class="breadcrumbs" id="shareBreadcrumbs"></div>
+        <div class="input-row" style="flex-wrap: wrap;">
+          <input type="search" class="input" id="shareSearch" placeholder="Search in folder…" style="width: 190px; padding: 7px 10px;">
+          <button type="button" class="btn btn-sm write-only" id="btnShareNewFolder">+ New Folder</button>
+          <button type="button" class="btn btn-sm btn-primary write-only" id="btnShareUpload">Upload Files</button>
+          <button type="button" class="btn btn-sm" id="btnShareRefresh">Refresh</button>
+          <input type="file" id="shareFileInput" multiple class="hidden">
+        </div>
+      </div>
+
+      <div class="dropzone write-only" id="shareDropzone">
+        <strong>Drag &amp; drop files here</strong> to upload, or click to select files.
+        <div class="progress-bar-wrap hidden" id="shareProgressWrap">
+          <div class="progress-bar" id="shareProgressBar"></div>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th style="width: 110px;">Size</th>
+              <th style="width: 170px;">Modified</th>
+              <th style="width: 220px; text-align: right;">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="shareTableBody">
+            <tr><td colspan="4" class="empty-state">Loading files…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </main>
+
+  <!-- Preview Modal -->
+  <div class="modal-backdrop hidden" id="modalPreview">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 class="modal-title" id="previewTitle">Preview</h3>
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <a class="btn btn-sm btn-primary" id="previewDownloadBtn" href="#" download>Download</a>
+          <button type="button" class="btn btn-sm btn-ghost" id="btnClosePreview">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="preview-box" id="previewBox"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <script src="/_ui/assets/share.js"></script>
+</body>
+</html>

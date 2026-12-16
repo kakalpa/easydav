@@ -1,0 +1,618 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>EasyDAV — Cross-Platform WebDAV Server</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"/>
+            <path d="M12 12v9"/>
+            <path d="m8 17 4-5 4 5"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">EasyDAV</div>
+          <div class="brand-sub" id="platformBadge">Cross-Platform WebDAV Server</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="mode-switch" role="group" aria-label="Experience level">
+          <button type="button" class="mode-btn active" id="btnModeSimple" title="Clean, guided setup for everyday file sharing">
+            Simple
+          </button>
+          <button type="button" class="mode-btn" id="btnModeAdvanced" title="Full controls: multi-user accounts, HTTPS/TLS, ports, logs & CLI helpers">
+            Advanced
+          </button>
+        </div>
+
+        <button type="button" class="btn btn-icon btn-ghost" id="btnTheme" title="Toggle light / dark theme" aria-label="Toggle theme">
+          <span id="themeIcon">🌙</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Hero Status Banner -->
+    <section class="hero-card" id="heroCard">
+      <div class="hero-left">
+        <div class="status-orb" aria-hidden="true">
+          <span class="status-dot"></span>
+        </div>
+        <div>
+          <h1 class="hero-title" id="heroTitle">Sharing is Off</h1>
+          <p class="hero-sub" id="heroSub">Choose a folder below and press Start Sharing to access your files from any device.</p>
+        </div>
+      </div>
+      <div class="hero-actions">
+        <button type="button" class="btn btn-lg btn-success" id="btnToggleServer">
+          Start Sharing
+        </button>
+        <button type="button" class="btn btn-lg hidden" id="btnRestartServer" title="Restart WebDAV server with latest settings">
+          Restart
+        </button>
+      </div>
+    </section>
+
+    <div class="callout callout-danger hidden" id="serverErrorBanner" style="margin-bottom: 18px;"></div>
+
+    <!-- Navigation Tabs -->
+    <nav class="nav-tabs" role="tablist">
+      <button type="button" class="nav-tab active" data-tab="setup" role="tab">
+        Setup &amp; Connect
+      </button>
+      <button type="button" class="nav-tab" data-tab="files" role="tab">
+        Files
+      </button>
+      <button type="button" class="nav-tab advanced-only hidden" data-tab="settings" role="tab">
+        Network &amp; Security
+      </button>
+      <button type="button" class="nav-tab advanced-only hidden" data-tab="logs" role="tab">
+        Live Activity <span class="tab-badge" id="logCountBadge">0</span>
+      </button>
+    </nav>
+
+    <!-- TAB 1: SETUP & CONNECT -->
+    <section class="tab-panel" id="tab-setup">
+      <!-- Advanced quick stats strip -->
+      <div class="stats-strip advanced-only hidden">
+        <div class="stat-box">
+          <div class="stat-label">State</div>
+          <div class="stat-val" id="statState">Stopped</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Uptime</div>
+          <div class="stat-val" id="statUptime">—</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Requests</div>
+          <div class="stat-val" id="statRequests">0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">Data Served</div>
+          <div class="stat-val" id="statBytes">0 B</div>
+        </div>
+      </div>
+
+      <div class="grid-main">
+        <!-- Left column: Guided setup -->
+        <div>
+          <!-- Step 1: Folder -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title"><span class="step-num">1</span> Folder to Share</h2>
+                <p class="card-desc">Only files inside this folder will be accessible to connected devices.</p>
+              </div>
+            </div>
+            <div class="field">
+              <div class="input-row">
+                <input type="text" class="input input-mono" id="inputSharedDir" placeholder="/path/to/folder" aria-label="Shared folder path">
+                <button type="button" class="btn" id="btnBrowseFolder">Browse…</button>
+                <button type="button" class="btn btn-primary" id="btnSaveFolder">Save</button>
+              </div>
+              <div class="field-hint">Tip: If the folder doesn't exist yet, EasyDAV will create it automatically when you start sharing.</div>
+            </div>
+          </div>
+
+          <!-- Step 2: Simple Mode Access & Safety -->
+          <div class="card simple-only" id="cardSimpleAccess">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title"><span class="step-num">2</span> Who Can Access?</h2>
+                <p class="card-desc">Pick whether devices on your Wi-Fi need a password and whether they can edit files.</p>
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="choice-grid">
+                <button type="button" class="choice-card selected" id="choiceOpen">
+                  <span class="choice-title">🌐 Open on Local Wi-Fi</span>
+                  <span class="choice-sub">Fastest setup — no password needed on trusted home Wi-Fi.</span>
+                </button>
+                <button type="button" class="choice-card" id="choiceProtected">
+                  <span class="choice-title">🔒 Password Protected</span>
+                  <span class="choice-sub">Requires a username and password to view or upload files.</span>
+                </button>
+              </div>
+            </div>
+
+            <div id="simpleCredsBox" class="hidden" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border);">
+              <div class="grid-2">
+                <div class="field">
+                  <label class="field-label" for="simpleUsername">Username</label>
+                  <input type="text" class="input" id="simpleUsername" placeholder="e.g. alex" autocomplete="off">
+                </div>
+                <div class="field">
+                  <label class="field-label" for="simplePassword">Password</label>
+                  <div class="input-row">
+                    <input type="password" class="input" id="simplePassword" placeholder="Enter password" autocomplete="new-password">
+                    <button type="button" class="btn btn-sm" id="btnToggleSimplePw" title="Show/Hide password">Show</button>
+                    <button type="button" class="btn btn-sm" id="btnGenSimplePw" title="Generate a strong password">Generate</button>
+                  </div>
+                  <div class="field-hint" id="simplePwHint"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="field" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border);">
+              <div class="field-label">Editing Permission</div>
+              <div class="choice-grid">
+                <button type="button" class="choice-card selected" id="choiceReadWrite">
+                  <span class="choice-title">✏️ View &amp; Upload (Read/Write)</span>
+                  <span class="choice-sub">Devices can download, upload, rename, and delete files.</span>
+                </button>
+                <button type="button" class="choice-card" id="choiceReadOnly">
+                  <span class="choice-title">👁️ View Only (Read-Only)</span>
+                  <span class="choice-sub">Devices can browse and download, but cannot change anything.</span>
+                </button>
+              </div>
+            </div>
+
+            <div style="margin-top: 14px; display: flex; justify-content: flex-end; gap: 8px; align-items: center;">
+              <span class="small muted" id="simpleAccessSummary"></span>
+              <button type="button" class="btn btn-primary" id="btnSaveSimpleAccess">Apply Access Settings</button>
+            </div>
+          </div>
+
+          <!-- Advanced Mode: Multi-User Management Card -->
+          <div class="card advanced-only hidden" id="cardAdvancedUsers">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title"><span class="step-num">2</span> Accounts &amp; Permissions</h2>
+                <p class="card-desc">Manage multiple users, per-user read-only permissions, and optional subfolder isolation.</p>
+              </div>
+              <button type="button" class="btn btn-sm btn-primary" id="btnAddUser">+ Add User</button>
+            </div>
+
+            <div class="toggle-row" style="padding-top: 0;">
+              <div>
+                <div class="toggle-label">Require Authentication (HTTP Basic Auth)</div>
+                <div class="toggle-sub">When off, anyone on the bound network can access the share.</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="chkAdvAuth">
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-label">Global Read-Only Mode</div>
+                <div class="toggle-sub">Overrides all users and blocks uploads, edits, and deletions.</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="chkAdvReadOnly">
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div id="usersTableWrap" style="margin-top: 14px;">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Username</th>
+                      <th>Permission</th>
+                      <th>Folder Scope</th>
+                      <th style="text-align: right;">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="usersTableBody">
+                    <tr><td colspan="4" class="muted" style="text-align:center;">No user accounts yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right column: Connect & QR -->
+        <div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title"><span class="step-num">3</span> Connect Your Devices</h2>
+                <p class="card-desc">Use the WebDAV address in file apps, or open the Web Browser link on any phone or laptop.</p>
+              </div>
+            </div>
+
+            <div class="url-box">
+              <div class="url-label">WebDAV Server Address</div>
+              <div class="url-value" id="davUrlText">http://127.0.0.1:8081/dav</div>
+              <div class="url-actions">
+                <button type="button" class="btn btn-sm btn-primary" id="btnCopyDavUrl">Copy Address</button>
+                <button type="button" class="btn btn-sm" id="btnOpenWebShare">Open Web Browser ↗</button>
+              </div>
+            </div>
+
+            <div class="qr-wrap">
+              <div class="qr-box" id="qrContainer"></div>
+              <div class="qr-caption" id="qrCaption">Scan with your phone camera to open the Web File Browser on the same Wi-Fi.</div>
+              <div class="pill-tabs" style="margin-top: 10px; margin-bottom: 0;">
+                <button type="button" class="pill-tab active" data-qr="browser">QR: Web Browser</button>
+                <button type="button" class="pill-tab" data-qr="dav">QR: WebDAV URL</button>
+              </div>
+            </div>
+
+            <div class="callout callout-info" id="httpsNote" style="display: none;">
+              Using a self-signed HTTPS certificate? Your browser or OS may ask you to trust the certificate the first time you connect.
+            </div>
+          </div>
+
+          <!-- Step-by-Step OS Connect Guides -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">How to Connect</h2>
+                <p class="card-desc">Step-by-step instructions tailored to each device.</p>
+              </div>
+            </div>
+
+            <div class="pill-tabs" id="guideTabs">
+              <button type="button" class="pill-tab active" data-guide="windows">Windows</button>
+              <button type="button" class="pill-tab" data-guide="macos">macOS</button>
+              <button type="button" class="pill-tab" data-guide="linux">Linux</button>
+              <button type="button" class="pill-tab" data-guide="mobile">Phone / Tablet</button>
+              <button type="button" class="pill-tab advanced-only hidden" data-guide="cli">CLI / rclone</button>
+            </div>
+
+            <div id="guideContent"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: BUILT-IN FILE MANAGER -->
+    <section class="tab-panel hidden" id="tab-files">
+      <div class="card">
+        <div class="fb-toolbar">
+          <div class="breadcrumbs" id="fbBreadcrumbs"></div>
+          <div class="input-row" style="flex-wrap: wrap;">
+            <input type="search" class="input" id="fbSearch" placeholder="Filter files…" style="width: 190px; padding: 7px 10px;">
+            <button type="button" class="btn btn-sm" id="btnFbNewFolder">+ New Folder</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnFbUpload">Upload Files</button>
+            <button type="button" class="btn btn-sm" id="btnFbRefresh" title="Refresh folder">Refresh</button>
+            <input type="file" id="fbFileInput" multiple class="hidden">
+          </div>
+        </div>
+
+        <div class="dropzone" id="fbDropzone">
+          <strong>Drag &amp; drop files here</strong> to add them to your shared folder, or click to choose files.
+          <div class="progress-bar-wrap hidden" id="fbProgressWrap">
+            <div class="progress-bar" id="fbProgressBar"></div>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th style="width: 110px;">Size</th>
+                <th style="width: 170px;">Modified</th>
+                <th style="width: 220px; text-align: right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="fbTableBody">
+              <tr><td colspan="4" class="empty-state">Loading files…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: ADVANCED NETWORK & SECURITY -->
+    <section class="tab-panel hidden" id="tab-settings">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Network &amp; Protocol</h2>
+              <p class="card-desc">Fine-tune listening interface, port, URL prefix, and limits.</p>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="advHost">
+              Listen Interface
+              <span class="help-tip" title="0.0.0.0 lets any device on your Wi-Fi/LAN connect. 127.0.0.1 restricts access to this computer only.">?</span>
+            </label>
+            <select class="select" id="advHost">
+              <option value="0.0.0.0">All network interfaces (0.0.0.0 — LAN &amp; Wi-Fi)</option>
+              <option value="127.0.0.1">This computer only (127.0.0.1 — Localhost)</option>
+            </select>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="advPort">
+                Port
+                <span class="help-tip" title="Network port number (1024–65535 recommended). Default is 8081.">?</span>
+              </label>
+              <input type="number" class="input input-mono" id="advPort" min="1" max="65535" value="8081">
+            </div>
+            <div class="field">
+              <label class="field-label" for="advPrefix">
+                WebDAV URL Prefix
+                <span class="help-tip" title="URL path for WebDAV clients, e.g. /dav or /.">?</span>
+              </label>
+              <input type="text" class="input input-mono" id="advPrefix" value="/dav" placeholder="/dav">
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="advMaxUpload">
+              Max Upload Size (MB)
+              <span class="help-tip" title="Maximum size per uploaded file in megabytes. Set to 0 for unlimited.">?</span>
+            </label>
+            <input type="number" class="input input-mono" id="advMaxUpload" min="0" value="512">
+            <div class="field-hint">Set to <code>0</code> for unlimited file size.</div>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-label">Enable Built-in Web File Browser</div>
+              <div class="toggle-sub">Allow visitors to browse &amp; upload from any browser at the server root URL.</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkAdvWebBrowser" checked>
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-label">Show Hidden Files (Dotfiles)</div>
+              <div class="toggle-sub">Expose files and folders starting with a dot (like <code>.env</code> or <code>.git</code>).</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkAdvShowHidden">
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-label">Enable CORS Headers</div>
+              <div class="toggle-sub">Allow external browser-based WebDAV apps to connect across origins.</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkAdvCORS">
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-label">Auto-Start Server on Launch</div>
+              <div class="toggle-sub">Automatically start sharing whenever you open EasyDAV.</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkAdvAutoStart">
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div style="margin-top: 16px; display: flex; justify-content: flex-end;">
+            <button type="button" class="btn btn-primary" id="btnSaveAdvNetwork">Save &amp; Apply Network Settings</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">HTTPS / TLS Encryption</h2>
+                <p class="card-desc">Encrypt transfers and passwords over Wi-Fi using TLS.</p>
+              </div>
+            </div>
+
+            <div class="toggle-row" style="padding-top: 0;">
+              <div>
+                <div class="toggle-label">Enable HTTPS (TLS)</div>
+                <div class="toggle-sub">Recommended when sharing with passwords on shared networks.</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="chkAdvTLS">
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="field" style="margin-top: 12px;">
+              <label class="field-label" for="advCertFile">Certificate File (.pem / .crt)</label>
+              <input type="text" class="input input-mono" id="advCertFile" placeholder="/path/to/cert.pem">
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="advKeyFile">Private Key File (.pem / .key)</label>
+              <input type="text" class="input input-mono" id="advKeyFile" placeholder="/path/to/key.pem">
+            </div>
+
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px;">
+              <button type="button" class="btn" id="btnGenTLS">Generate Self-Signed Certificate</button>
+              <button type="button" class="btn btn-primary" id="btnSaveTLS">Save TLS Settings</button>
+            </div>
+            <div class="field-hint">One-click self-signed certificates automatically include <code>localhost</code> and your current LAN IP addresses.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Configuration Backup</h2>
+                <p class="card-desc">Export or import EasyDAV settings as JSON.</p>
+              </div>
+            </div>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <a class="btn" href="/api/config/export" download="easydav-config.json">Export Config JSON</a>
+              <button type="button" class="btn" id="btnImportConfig">Import Config JSON</button>
+              <input type="file" id="importConfigInput" accept="application/json,.json" class="hidden">
+            </div>
+            <div class="field-hint" id="configPathHint" style="margin-top: 10px;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: LIVE ACTIVITY LOGS -->
+    <section class="tab-panel hidden" id="tab-logs">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Live Request Log</h2>
+            <p class="card-desc">Real-time WebDAV and web browser requests handled by your server.</p>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <input type="search" class="input" id="logFilter" placeholder="Filter by method, path, IP…" style="width: 220px; padding: 6px 10px;">
+            <button type="button" class="btn btn-sm" id="btnClearLogs">Clear Log</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width: 90px;">Time</th>
+                <th style="width: 95px;">Method</th>
+                <th>Path</th>
+                <th style="width: 75px;">Status</th>
+                <th style="width: 110px;">User</th>
+                <th style="width: 125px;">Client IP</th>
+                <th style="width: 85px;">Time</th>
+              </tr>
+            </thead>
+            <tbody id="logsTableBody">
+              <tr><td colspan="7" class="empty-state">No requests recorded yet. Start the server and connect a device to see live activity.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: Cross-Platform Folder Picker -->
+  <div class="modal-backdrop hidden" id="modalFolderPicker">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 class="modal-title">Choose Folder to Share</h3>
+        <button type="button" class="btn btn-sm btn-ghost" data-close="modalFolderPicker">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="input-row" style="margin-bottom: 12px;">
+          <button type="button" class="btn btn-sm" id="btnPickerUp">↑ Up</button>
+          <input type="text" class="input input-mono" id="pickerPathInput">
+          <button type="button" class="btn btn-sm" id="btnPickerGo">Go</button>
+        </div>
+        <div class="picker-layout">
+          <div class="picker-sidebar" id="pickerShortcuts"></div>
+          <div>
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+              <span class="small muted">Subfolders</span>
+              <button type="button" class="btn btn-sm" id="btnPickerNewFolder">+ New Folder</button>
+            </div>
+            <div class="picker-list" id="pickerDirList"></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close="modalFolderPicker">Cancel</button>
+        <button type="button" class="btn btn-primary" id="btnPickerSelect">Select This Folder</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Add / Edit User (Advanced Mode) -->
+  <div class="modal-backdrop hidden" id="modalUser">
+    <div class="modal" style="max-width: 480px;">
+      <div class="modal-header">
+        <h3 class="modal-title" id="modalUserTitle">Add User Account</h3>
+        <button type="button" class="btn btn-sm btn-ghost" data-close="modalUser">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label class="field-label" for="userModalName">Username</label>
+          <input type="text" class="input" id="userModalName" placeholder="e.g. alice" autocomplete="off">
+        </div>
+        <div class="field">
+          <label class="field-label" for="userModalPass">Password</label>
+          <div class="input-row">
+            <input type="password" class="input" id="userModalPass" placeholder="Enter password" autocomplete="new-password">
+            <button type="button" class="btn btn-sm" id="btnGenUserPw">Generate</button>
+          </div>
+          <div class="field-hint" id="userModalPassHint"></div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="userModalSubPath">
+            Subfolder Scope
+            <span class="help-tip" title="Restrict this user to a subfolder inside the shared folder, e.g. /photos or / for everything.">?</span>
+          </label>
+          <input type="text" class="input input-mono" id="userModalSubPath" value="/" placeholder="/">
+        </div>
+        <div class="toggle-row" style="border: none; padding-bottom: 0;">
+          <div>
+            <div class="toggle-label">Read-Only Account</div>
+            <div class="toggle-sub">User can download files but cannot modify or upload.</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="userModalReadOnly">
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close="modalUser">Cancel</button>
+        <button type="button" class="btn btn-primary" id="btnSaveUserModal">Save User</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: File Preview -->
+  <div class="modal-backdrop hidden" id="modalPreview">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h3 class="modal-title" id="previewTitle">Preview</h3>
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <a class="btn btn-sm btn-primary" id="previewDownloadBtn" href="#" download>Download</a>
+          <button type="button" class="btn btn-sm btn-ghost" data-close="modalPreview">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="preview-box" id="previewBox"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <script src="/qrcode.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
