@@ -79,10 +79,7 @@ func (f *mountWebDAVFS) OpenFile(_ context.Context, name string, flag int, perm 
 	if err != nil {
 		return nil, err
 	}
-	if f.showHidden {
-		return file, nil
-	}
-	return &filteredOSFile{File: file}, nil
+	return &filteredOSFile{File: file, showHidden: f.showHidden}, nil
 }
 
 func (f *mountWebDAVFS) RemoveAll(_ context.Context, name string) error {
@@ -143,7 +140,11 @@ func (f *mountWebDAVFS) Stat(_ context.Context, name string) (os.FileInfo, error
 	if err != nil {
 		return nil, err
 	}
-	return os.Stat(abs)
+	fi, err := os.Stat(abs)
+	if err != nil {
+		return nil, err
+	}
+	return typedFileInfo{FileInfo: fi}, nil
 }
 
 func (f *mountWebDAVFS) openVirtualRoot() webdav.File {
@@ -161,6 +162,15 @@ func (f *mountWebDAVFS) openVirtualRoot() webdav.File {
 
 type filteredOSFile struct {
 	*os.File
+	showHidden bool
+}
+
+func (ff *filteredOSFile) Stat() (os.FileInfo, error) {
+	fi, err := ff.File.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return typedFileInfo{FileInfo: fi}, nil
 }
 
 func (ff *filteredOSFile) Readdir(count int) ([]os.FileInfo, error) {
@@ -170,11 +180,28 @@ func (ff *filteredOSFile) Readdir(count int) ([]os.FileInfo, error) {
 	}
 	out := make([]os.FileInfo, 0, len(entries))
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), ".") {
-			out = append(out, e)
+		if !ff.showHidden && strings.HasPrefix(e.Name(), ".") {
+			continue
 		}
+		out = append(out, typedFileInfo{FileInfo: e})
 	}
 	return out, err
+}
+
+// typedFileInfo implements webdav.ContentTyper so PROPFIND reports accurate video/audio/subtitle
+// MIME types instantly without reading 512 bytes from every movie file on disk.
+type typedFileInfo struct {
+	os.FileInfo
+}
+
+func (t typedFileInfo) ContentType(_ context.Context) (string, error) {
+	if t.IsDir() {
+		return "", webdav.ErrNotImplemented
+	}
+	if mt := MediaContentType(t.Name()); mt != "" {
+		return mt, nil
+	}
+	return "", webdav.ErrNotImplemented
 }
 
 type virtualDirInfo struct {

@@ -439,6 +439,16 @@ func (sr *statusRecorder) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func (sr *statusRecorder) Flush() {
+	if f, ok := sr.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
 func clientIPFromReq(r *http.Request) string {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
@@ -452,9 +462,11 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 		sr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		clientIP := clientIPFromReq(r)
 
-		// Baseline security headers.
-		sr.Header().Set("X-Content-Type-Options", "nosniff")
+		// Baseline security headers (skip nosniff on raw media downloads so TV/mobile players can demux freely).
 		sr.Header().Set("Referrer-Policy", "no-referrer")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			sr.Header().Set("X-Content-Type-Options", "nosniff")
+		}
 
 		// Enforce IP allowlist / denylist before authentication or file access.
 		if m.ipFilter != nil {
@@ -661,6 +673,18 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 		bwLimiter := m.bwLimiter
 		m.mu.RUnlock()
 
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			relPath := strings.TrimPrefix(r.URL.Path, handlerPrefix)
+			if _, info, rErr := ms.ResolveFile(relPath, cfg.ShowHidden); rErr == nil && !info.IsDir() {
+				// Explicitly advertise byte-range seeking and accurate media Content-Type before
+				// ServeContent runs — critical for MX Player, ExoPlayer, VLC, and Smart TV players.
+				sr.Header().Set("Accept-Ranges", "bytes")
+				if mt := MediaContentType(info.Name()); mt != "" {
+					sr.Header().Set("Content-Type", mt)
+				}
+			}
+		}
+
 		var davWriter http.ResponseWriter = sr
 		if r.Method == http.MethodGet && bwLimiter != nil {
 			davWriter = security.NewThrottledResponseWriter(r.Context(), sr, bwLimiter)
@@ -813,6 +837,10 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 		}
 		if r.URL.Query().Get("dl") == "1" {
 			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", info.Name()))
+		}
+		w.Header().Set("Accept-Ranges", "bytes")
+		if mt := MediaContentType(info.Name()); mt != "" {
+			w.Header().Set("Content-Type", mt)
 		}
 		dst := security.NewThrottledResponseWriter(r.Context(), w, m.bwLimiter)
 		http.ServeFile(dst, r, full)

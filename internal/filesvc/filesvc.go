@@ -152,7 +152,7 @@ func DetectMimeAndPreview(name string) (string, string) {
 		return mt, "image"
 	case ".pdf":
 		return "application/pdf", "pdf"
-	case ".mp4", ".webm", ".mov", ".m4v", ".ogv":
+	case ".mp4", ".webm", ".mov", ".m4v", ".ogv", ".mkv", ".avi", ".m2ts", ".mts", ".flv", ".wmv", ".mpg", ".mpeg", ".vob", ".3gp":
 		if mt == "" {
 			mt = "video/mp4"
 		}

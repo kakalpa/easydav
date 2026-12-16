@@ -602,3 +602,98 @@ func TestSecurityIPFilterDropBoxQuotaAndCAEndpoint(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+func TestMediaStreamingRangeAndMimeTypes(t *testing.T) {
+	sharedDir := t.TempDir()
+	mkvData := bytes.Repeat([]byte("0123456789"), 100) // 1000 bytes
+	_ = os.WriteFile(filepath.Join(sharedDir, "Movie [1080p].mkv"), mkvData, 0o644)
+	_ = os.WriteFile(filepath.Join(sharedDir, "Clip.ts"), []byte("ts-stream-bytes"), 0o644)
+	_ = os.WriteFile(filepath.Join(sharedDir, "Movie [1080p].srt"), []byte("1\n00:00:01,000 --> 00:00:02,000\nHello\n"), 0o644)
+
+	assets, err := ui.Assets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := getFreePort(t)
+	cfg := config.Default()
+	cfg.SharedDir = sharedDir
+	cfg.Host = "127.0.0.1"
+	cfg.Port = port
+	cfg.AuthEnabled = false
+
+	mgr := davserver.NewManager(assets)
+	if err := mgr.Start(cfg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer mgr.Stop()
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	client := &http.Client{}
+
+	// 1. PROPFIND must advertise proper video/subtitle MIME types (including .mkv and .ts)
+	req, _ := http.NewRequest("PROPFIND", base+"/dav/", nil)
+	req.Header.Set("Depth", "1")
+	resp, err := client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusMultiStatus {
+		t.Fatalf("PROPFIND failed: err=%v status=%v", err, resp)
+	}
+	propXML, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	xmlStr := string(propXML)
+	if !strings.Contains(xmlStr, "video/x-matroska") || !strings.Contains(xmlStr, "video/mp2t") || !strings.Contains(xmlStr, "application/x-subrip") {
+		t.Fatalf("PROPFIND missing accurate media content types: %s", xmlStr)
+	}
+
+	// 2. HEAD on .mkv must advertise Accept-Ranges: bytes & video/x-matroska without nosniff
+	req, _ = http.NewRequest(http.MethodHead, base+"/dav/Movie%20%5B1080p%5D.mkv", nil)
+	resp, err = client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD .mkv failed: err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+	if resp.Header.Get("Accept-Ranges") != "bytes" {
+		t.Fatalf("expected Accept-Ranges: bytes, got %q", resp.Header.Get("Accept-Ranges"))
+	}
+	if resp.Header.Get("Content-Type") != "video/x-matroska" {
+		t.Fatalf("expected video/x-matroska, got %q", resp.Header.Get("Content-Type"))
+	}
+	if resp.Header.Get("X-Content-Type-Options") != "" {
+		t.Fatalf("expected no nosniff header on media stream, got %q", resp.Header.Get("X-Content-Type-Options"))
+	}
+
+	// 3. Initial Range probe (bytes=0-99) -> 206 Partial Content
+	req, _ = http.NewRequest(http.MethodGet, base+"/dav/Movie%20%5B1080p%5D.mkv", nil)
+	req.Header.Set("Range", "bytes=0-99")
+	resp, err = client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("Range 0-99 failed: err=%v status=%v", err, resp)
+	}
+	chunk, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if len(chunk) != 100 || resp.Header.Get("Content-Range") != "bytes 0-99/1000" {
+		t.Fatalf("unexpected initial range response: len=%d Content-Range=%q", len(chunk), resp.Header.Get("Content-Range"))
+	}
+
+	// 4. Tail seek Range probe (bytes=900-) -> 206 Partial Content (MP4 moov / MKV Cues seek)
+	req, _ = http.NewRequest(http.MethodGet, base+"/dav/Movie%20%5B1080p%5D.mkv", nil)
+	req.Header.Set("Range", "bytes=900-")
+	resp, err = client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("Range 900- failed: err=%v status=%v", err, resp)
+	}
+	tail, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if len(tail) != 100 || resp.Header.Get("Content-Range") != "bytes 900-999/1000" {
+		t.Fatalf("unexpected tail range response: len=%d Content-Range=%q", len(tail), resp.Header.Get("Content-Range"))
+	}
+
+	// 5. .ts must return video/mp2t (not Qt Linguist text/vnd.trolltech.linguist)
+	resp, err = client.Get(base + "/dav/Clip.ts")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET Clip.ts failed: err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+	if resp.Header.Get("Content-Type") != "video/mp2t" {
+		t.Fatalf("expected video/mp2t for .ts, got %q", resp.Header.Get("Content-Type"))
+	}
+}

@@ -11,6 +11,7 @@
     trashEnabled: true,
     quotaMB: 0,
     usedBytes: 0,
+    davPrefix: "/dav",
     dropBoxUploaded: [],
     user: "guest",
     viewMode: localStorage.getItem("easydav-share-view") || "list",
@@ -152,6 +153,7 @@
     state.trashEnabled = !!info.trash_enabled;
     state.quotaMB = info.quota_mb || 0;
     state.usedBytes = info.used_bytes || 0;
+    state.davPrefix = info.dav_prefix || "/dav";
     state.user = info.user || "guest";
     $("shareSubtitle").textContent = info.auth_enabled
       ? `Signed in as ${state.user}`
@@ -230,6 +232,15 @@
     return state.entries.filter((e) => !q || e.name.toLowerCase().includes(q));
   }
 
+  function directStreamURL(relPath) {
+    const base = state.davPrefix === "/" ? "" : state.davPrefix;
+    const encoded = String(relPath || "/")
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    return base + encoded;
+  }
+
   function renderEntries() {
     const list = filteredEntries();
     const canWrite = !(state.readOnly || state.dirReadOnly || state.isVirtualRoot);
@@ -261,7 +272,7 @@
                 ${
                   e.is_dir
                     ? `<a class="btn btn-sm" href="/_ui/api/zip?path=${encodeURIComponent(e.path)}">ZIP</a>`
-                    : `<a class="btn btn-sm" href="/_ui/api/download?path=${encodeURIComponent(e.path)}&dl=1" download>Download</a>`
+                    : `${e.preview_kind === "video" || e.preview_kind === "audio" ? `<a class="btn btn-sm btn-primary" href="${esc(directStreamURL(e.path))}">Stream</a>` : ""}<a class="btn btn-sm" href="/_ui/api/download?path=${encodeURIComponent(e.path)}&dl=1" download>Download</a>`
                 }
                 ${canWrite ? `<button type="button" class="btn btn-sm btn-danger" data-delete="${esc(e.path)}" data-name="${esc(e.name)}">Delete</button>` : ""}
               </div>
@@ -297,7 +308,7 @@
             ${
               e.is_dir
                 ? `<a class="btn btn-sm" href="/_ui/api/zip?path=${encodeURIComponent(e.path)}">ZIP</a>`
-                : `<a class="btn btn-sm" href="/_ui/api/download?path=${encodeURIComponent(e.path)}&dl=1" download>Download</a>`
+                : `${e.preview_kind === "video" || e.preview_kind === "audio" ? `<a class="btn btn-sm btn-primary" href="${esc(directStreamURL(e.path))}">Stream</a>` : ""}<a class="btn btn-sm" href="/_ui/api/download?path=${encodeURIComponent(e.path)}&dl=1" download>Download</a>`
             }
             ${canWrite ? `<button type="button" class="btn btn-sm" data-rename="${esc(e.path)}" data-name="${esc(e.name)}">Rename</button>` : ""}
             ${canWrite ? `<button type="button" class="btn btn-sm btn-danger" data-delete="${esc(e.path)}" data-name="${esc(e.name)}">Delete</button>` : ""}

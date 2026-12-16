@@ -166,3 +166,13 @@ func (tw *ThrottledResponseWriter) Write(p []byte) (int, error) {
 	}
 	return total, nil
 }
+
+func (tw *ThrottledResponseWriter) Flush() {
+	if f, ok := tw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (tw *ThrottledResponseWriter) Unwrap() http.ResponseWriter {
+	return tw.ResponseWriter
+}

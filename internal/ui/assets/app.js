@@ -144,7 +144,8 @@
   }
 
   function generatePassword(len) {
-    const chars = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%";
+    // URL-safe character set (avoids @, #, %, :, / which break http://user:pass@host URLs in MX Player & Kodi).
+    const chars = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789-_";
     const arr = new Uint32Array(len || 14);
     crypto.getRandomValues(arr);
     let out = "";
