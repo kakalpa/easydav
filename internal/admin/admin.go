@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"easydav/internal/config"
 	"easydav/internal/davserver"
@@ -21,19 +22,22 @@ import (
 	"easydav/internal/netinfo"
 	"easydav/internal/service"
 	"easydav/internal/tlsgen"
+	"easydav/internal/updater"
 )
 
 // Server handles the local-only Control Panel UI & REST API.
 type Server struct {
-	mu      sync.RWMutex
-	cfg     *config.Config
-	cfgPath string
-	dav     *davserver.Manager
-	svc     *service.Manager
-	uiPort  int
-	uiFS    fs.FS
-	version string
-	mux     *http.ServeMux
+	mu          sync.RWMutex
+	cfg         *config.Config
+	cfgPath     string
+	dav         *davserver.Manager
+	svc         *service.Manager
+	upd         *updater.Manager
+	restartHook func()
+	uiPort      int
+	uiFS        fs.FS
+	version     string
+	mux         *http.ServeMux
 }
 
 // NewServer constructs a Control Panel HTTP server.
@@ -43,6 +47,7 @@ func NewServer(cfg *config.Config, cfgPath string, dav *davserver.Manager, uiFS 
 		cfgPath: cfgPath,
 		dav:     dav,
 		svc:     service.NewManager(),
+		upd:     updater.NewManager(version),
 		uiPort:  8080,
 		uiFS:    uiFS,
 		version: version,
@@ -50,6 +55,16 @@ func NewServer(cfg *config.Config, cfgPath string, dav *davserver.Manager, uiFS 
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetUpdater overrides the updater manager and optional self-restart callback.
+func (s *Server) SetUpdater(upd *updater.Manager, onRestart func()) {
+	s.mu.Lock()
+	if upd != nil {
+		s.upd = upd
+	}
+	s.restartHook = onRestart
+	s.mu.Unlock()
 }
 
 // SetServiceManager overrides the service manager and configured Control Panel port.
@@ -97,6 +112,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/service/start", s.handleServiceStart)
 	s.mux.HandleFunc("/api/service/stop", s.handleServiceStop)
 	s.mux.HandleFunc("/api/service/restart", s.handleServiceRestart)
+	s.mux.HandleFunc("/api/update/status", s.handleUpdateStatus)
+	s.mux.HandleFunc("/api/update/check", s.handleUpdateCheck)
+	s.mux.HandleFunc("/api/update/apply", s.handleUpdateApply)
 	s.mux.HandleFunc("/api/logs", s.handleLogs)
 	s.mux.HandleFunc("/api/logs/stream", s.handleLogsStream)
 	s.mux.HandleFunc("/", s.handleUI)
@@ -142,6 +160,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"status":     s.dav.Status(cfg),
 		"config":     cfg.ToPublic(),
 		"service":    s.serviceManager().Status(),
+		"update":     s.updaterManager().Status(),
 		"interfaces": netinfo.ListLocalIPs(),
 		"platform": map[string]string{
 			"os":          runtime.GOOS,
@@ -165,6 +184,8 @@ type configPatch struct {
 	EnableCORS       *bool   `json:"enable_cors"`
 	MaxUploadMB      *int64  `json:"max_upload_mb"`
 	AutoStart        *bool   `json:"auto_start"`
+	CheckUpdates     *bool   `json:"check_updates"`
+	AutoUpdate       *bool   `json:"auto_update"`
 	TLSEnabled       *bool   `json:"tls_enabled"`
 	TLSCertFile      *string `json:"tls_cert_file"`
 	TLSKeyFile       *string `json:"tls_key_file"`
@@ -232,6 +253,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if patch.AutoStart != nil {
 			next.AutoStart = *patch.AutoStart
+		}
+		if patch.CheckUpdates != nil {
+			next.CheckUpdates = *patch.CheckUpdates
+		}
+		if patch.AutoUpdate != nil {
+			next.AutoUpdate = *patch.AutoUpdate
 		}
 		if patch.TLSEnabled != nil {
 			next.TLSEnabled = *patch.TLSEnabled
@@ -911,6 +938,8 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	next.EnableCORS = incoming.EnableCORS
 	next.MaxUploadMB = incoming.MaxUploadMB
 	next.AutoStart = incoming.AutoStart
+	next.CheckUpdates = incoming.CheckUpdates
+	next.AutoUpdate = incoming.AutoUpdate
 	next.TLSEnabled = incoming.TLSEnabled
 	next.TLSCertFile = incoming.TLSCertFile
 	next.TLSKeyFile = incoming.TLSKeyFile
@@ -1038,6 +1067,73 @@ func (s *Server) handleServiceRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"service": st})
+}
+
+func (s *Server) updaterManager() *updater.Manager {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.upd
+}
+
+func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"update": s.updaterManager().Status(),
+	})
+}
+
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "POST or GET required")
+		return
+	}
+	st, err := s.updaterManager().Check(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error":  err.Error(),
+			"update": st,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"update": st,
+	})
+}
+
+func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	res, err := s.updaterManager().Apply(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.RLock()
+	restartHook := s.restartHook
+	s.mu.RUnlock()
+
+	restarting := res.Updated && restartHook != nil
+	writeJSON(w, http.StatusOK, map[string]any{
+		"result":     res,
+		"update":     s.updaterManager().Status(),
+		"restarting": restarting,
+	})
+
+	if restarting {
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		go func() {
+			time.Sleep(450 * time.Millisecond)
+			restartHook()
+		}()
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

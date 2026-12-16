@@ -9,6 +9,8 @@
     status: null,
     config: null,
     service: null,
+    update: null,
+    updateDismissed: false,
     interfaces: [],
     platform: null,
     simpleAuthEnabled: false,
@@ -207,6 +209,7 @@
       state.status = data.status;
       state.config = data.config;
       state.service = data.service || null;
+      state.update = data.update || null;
       state.interfaces = data.interfaces || [];
       state.platform = data.platform;
       renderAll();
@@ -288,6 +291,8 @@
     $("chkAdvShowHidden").checked = !!cfg.show_hidden;
     $("chkAdvCORS").checked = !!cfg.enable_cors;
     $("chkAdvAutoStart").checked = !!cfg.auto_start;
+    $("chkAdvCheckUpdates").checked = !!cfg.check_updates;
+    $("chkAdvAutoUpdate").checked = !!cfg.auto_update;
 
     // TLS settings
     $("chkAdvTLS").checked = !!cfg.tls_enabled;
@@ -298,8 +303,165 @@
     // URLs & QR
     $("davUrlText").textContent = st.urls.primary_dav;
     renderServiceUI();
+    renderUpdateUI();
     renderQR();
     renderGuides();
+  }
+
+  function renderUpdateUI() {
+    const upd = state.update;
+    if (!upd) return;
+
+    const headerBtn = $("btnHeaderUpdate");
+    const banner = $("updateBanner");
+    const advBadge = $("advUpdateBadge");
+    const advApplyBtn = $("btnAdvApplyUpdate");
+
+    $("advUpdateCurrent").textContent = "v" + (upd.current_version || "—");
+    $("advUpdateLatest").textContent = upd.latest_version ? "v" + upd.latest_version : "—";
+
+    if (upd.updating) {
+      headerBtn.textContent = "Updating…";
+      headerBtn.disabled = true;
+      advBadge.textContent = "Updating…";
+      advBadge.className = "badge badge-info";
+      return;
+    }
+
+    headerBtn.disabled = false;
+    if (upd.update_available) {
+      headerBtn.textContent = `⬆ Update v${upd.latest_version}`;
+      headerBtn.className = "btn btn-sm btn-primary";
+
+      advBadge.textContent = `v${upd.latest_version} available`;
+      advBadge.className = "badge badge-info";
+      advApplyBtn.classList.remove("hidden");
+      advApplyBtn.textContent = `Update to v${upd.latest_version} & Restart`;
+
+      $("updateBannerTitle").textContent = `EasyDAV v${upd.latest_version} is available!`;
+      const sizeStr = upd.asset_size ? ` · ${formatBytes(upd.asset_size)}` : "";
+      $("updateBannerSub").textContent = `You are running v${upd.current_version}${sizeStr}. Downloads are SHA-256 verified before updating.`;
+      if (upd.release_url) {
+        $("updateBannerLink").href = upd.release_url;
+        $("updateBannerLink").classList.remove("hidden");
+      } else {
+        $("updateBannerLink").classList.add("hidden");
+      }
+      banner.classList.toggle("hidden", state.updateDismissed);
+    } else {
+      headerBtn.textContent = "Check Updates";
+      headerBtn.className = "btn btn-sm";
+      banner.classList.add("hidden");
+      advApplyBtn.classList.add("hidden");
+
+      if (upd.last_error) {
+        advBadge.textContent = "Check failed";
+        advBadge.className = "badge badge-warn";
+      } else if (upd.checked_at) {
+        advBadge.textContent = "Up to date";
+        advBadge.className = "badge badge-ok";
+      } else {
+        advBadge.textContent = "Not checked";
+        advBadge.className = "badge badge-neutral";
+      }
+    }
+
+    if (upd.last_error) {
+      $("advUpdateMeta").textContent = "Last check error: " + upd.last_error;
+    } else if (upd.checked_at) {
+      $("advUpdateMeta").textContent = `Last checked: ${formatDate(upd.checked_at)}`;
+    } else {
+      $("advUpdateMeta").textContent = "Not checked yet.";
+    }
+  }
+
+  async function checkForUpdates(silent) {
+    const headerBtn = $("btnHeaderUpdate");
+    const advBtn = $("btnAdvCheckUpdate");
+    headerBtn.disabled = true;
+    advBtn.disabled = true;
+    headerBtn.textContent = "Checking…";
+    try {
+      const data = await api("/api/update/check", { method: "POST" });
+      state.update = data.update;
+      state.updateDismissed = false;
+      renderUpdateUI();
+      if (!silent) {
+        if (state.update.update_available) {
+          toast(`EasyDAV v${state.update.latest_version} is available!`, "success");
+        } else {
+          toast(`You are already on the latest version (v${state.update.current_version}).`, "success");
+        }
+      }
+    } catch (err) {
+      if (!silent) toast("Update check failed: " + err.message, "error");
+      await refreshStatus();
+    } finally {
+      headerBtn.disabled = false;
+      advBtn.disabled = false;
+      renderUpdateUI();
+    }
+  }
+
+  async function applyUpdate() {
+    const targetVer = state.update && state.update.latest_version ? `v${state.update.latest_version}` : "the latest version";
+    if (!confirm(`Download, SHA-256 verify, and install EasyDAV ${targetVer}? EasyDAV will restart automatically.`)) {
+      return;
+    }
+
+    const bannerBtn = $("btnBannerUpdateNow");
+    const advBtn = $("btnAdvApplyUpdate");
+    const headerBtn = $("btnHeaderUpdate");
+    bannerBtn.disabled = true;
+    advBtn.disabled = true;
+    headerBtn.disabled = true;
+    bannerBtn.textContent = "Downloading & verifying…";
+    advBtn.textContent = "Downloading & verifying…";
+    toast(`Downloading EasyDAV ${targetVer} and verifying checksum…`);
+
+    try {
+      const data = await api("/api/update/apply", { method: "POST" });
+      if (data.result && data.result.updated) {
+        toast(`Updated to v${data.result.to_version}! Restarting EasyDAV…`, "success");
+        bannerBtn.textContent = "Restarting…";
+        advBtn.textContent = "Restarting…";
+        waitForReconnectAndReload(data.result.to_version);
+      } else {
+        toast("Already up to date!", "success");
+        await refreshStatus();
+      }
+    } catch (err) {
+      toast("Update failed: " + err.message, "error");
+      bannerBtn.disabled = false;
+      advBtn.disabled = false;
+      headerBtn.disabled = false;
+      bannerBtn.textContent = "Update & Restart";
+      renderUpdateUI();
+    }
+  }
+
+  function waitForReconnectAndReload(expectedVersion) {
+    let attempts = 0;
+    const poll = setInterval(async () => {
+      attempts++;
+      try {
+        const res = await fetch("/api/status", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          const runningVer = data && data.platform && data.platform.version;
+          if (!expectedVersion || runningVer === expectedVersion || attempts >= 6) {
+            clearInterval(poll);
+            window.location.reload();
+          }
+        }
+      } catch {
+        // Server is restarting; keep waiting.
+      }
+      if (attempts >= 35) {
+        clearInterval(poll);
+        toast("Update applied. Please refresh this page once EasyDAV restarts.", "success");
+      }
+    }, 800);
   }
 
   function renderServiceUI() {
@@ -1163,6 +1325,57 @@
         state.status = data.status;
         renderAll();
         toast(data.restart_error || "TLS settings saved", data.restart_error ? "error" : "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Software Update controls
+    $("btnHeaderUpdate").addEventListener("click", () => {
+      if (state.update && state.update.update_available) {
+        state.updateDismissed = false;
+        renderUpdateUI();
+        applyUpdate();
+      } else {
+        checkForUpdates(false);
+      }
+    });
+    $("btnBannerUpdateNow").addEventListener("click", applyUpdate);
+    $("btnDismissUpdate").addEventListener("click", () => {
+      state.updateDismissed = true;
+      renderUpdateUI();
+    });
+    $("btnAdvCheckUpdate").addEventListener("click", () => checkForUpdates(false));
+    $("btnAdvApplyUpdate").addEventListener("click", applyUpdate);
+
+    $("chkAdvCheckUpdates").addEventListener("change", async () => {
+      try {
+        const data = await api("/api/config", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ check_updates: $("chkAdvCheckUpdates").checked }),
+        });
+        state.config = data.config;
+        toast("Update check preference saved", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    $("chkAdvAutoUpdate").addEventListener("change", async () => {
+      const enabled = $("chkAdvAutoUpdate").checked;
+      try {
+        const data = await api("/api/config", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            auto_update: enabled,
+            check_updates: enabled ? true : $("chkAdvCheckUpdates").checked,
+          }),
+        });
+        state.config = data.config;
+        renderAll();
+        toast(enabled ? "Automatic updates enabled" : "Automatic updates disabled", "success");
       } catch (err) {
         toast(err.message, "error");
       }

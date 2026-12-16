@@ -50,7 +50,22 @@ EasyDAV starts the local Control Panel (default `http://127.0.0.1:8080`, automat
 --no-browser        Do not automatically open a browser window
 --config <path>     Custom path to config.json
 --service <action>  Manage background service: install, uninstall, status, start, stop, restart
+--check-update      Check if a newer EasyDAV release is available and exit
+--update            Download, SHA-256 verify, and install the latest release and exit
 --version           Print version and exit
+```
+
+### Automatic Updates & One-Click Update Button
+
+EasyDAV checks GitHub Releases for newer versions automatically (configurable in **Advanced → Network & Security → Software Updates**) and displays an **Update** button in the top bar whenever a newer release is available:
+
+- **One-click in the UI:** Downloads the matching platform binary, verifies its SHA-256 digest against `checksums.txt`, atomically replaces the executable, and seamlessly restarts EasyDAV.
+- **Optional full auto-update:** Enable *Install updates automatically* in Advanced Mode to update without manual clicks.
+- **From the CLI:**
+
+```bash
+./easydav update --check   # Check for a newer version
+./easydav update           # Download, SHA-256 verify, and replace binary
 ```
 
 ### Install as a Background Service (Optional)

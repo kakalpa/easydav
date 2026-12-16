@@ -3,7 +3,10 @@ package admin_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net"
@@ -12,13 +15,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"easydav/internal/admin"
 	"easydav/internal/config"
 	"easydav/internal/davserver"
 	"easydav/internal/service"
 	"easydav/internal/ui"
+	"easydav/internal/updater"
 )
 
 func setupAdminTest(t *testing.T) (*httptest.Server, *davserver.Manager, string) {
@@ -371,5 +377,79 @@ func TestAdminServiceEndpoints(t *testing.T) {
 	svcMap = data["service"].(map[string]any)
 	if svcMap["installed"] != false {
 		t.Fatalf("expected installed=false after uninstall, got %+v", svcMap)
+	}
+}
+
+func TestAdminUpdateEndpoints(t *testing.T) {
+	dir := t.TempDir()
+	sharedDir := filepath.Join(dir, "shared")
+	_ = os.MkdirAll(sharedDir, 0o755)
+	cfg := config.Default()
+	cfg.SharedDir = sharedDir
+	assets, err := ui.Assets()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assetName := updater.ExpectedAssetName("linux", "amd64")
+	payload := []byte("updated-v1.2.0-bytes")
+	sum := sha256.Sum256(payload)
+	sumHex := hex.EncodeToString(sum[:])
+
+	var ghSrv *httptest.Server
+	ghSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/test/easydav/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.2.0",
+				"html_url": "https://github.com/test/easydav/releases/tag/v1.2.0",
+				"assets": []map[string]any{
+					{"name": assetName, "size": len(payload), "browser_download_url": ghSrv.URL + "/dl/" + assetName},
+					{"name": "checksums.txt", "browser_download_url": ghSrv.URL + "/dl/checksums.txt"},
+				},
+			})
+		case "/dl/checksums.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", sumHex, assetName)
+		case "/dl/" + assetName:
+			_, _ = w.Write(payload)
+		}
+	}))
+	defer ghSrv.Close()
+
+	exePath := filepath.Join(dir, assetName)
+	_ = os.WriteFile(exePath, []byte("old-v1.1.0"), 0o755)
+
+	mgr := davserver.NewManager(assets)
+	srv := admin.NewServer(cfg, filepath.Join(dir, "config.json"), mgr, assets, "1.1.0")
+	var restarted atomic.Bool
+	updMgr := updater.NewManagerForTest("1.1.0", "test/easydav", ghSrv.URL, "linux", "amd64", exePath, ghSrv.Client())
+	srv.SetUpdater(updMgr, func() { restarted.Store(true) })
+
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	resp, data := doJSON(t, http.MethodPost, ts.URL+"/api/update/check", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/update/check failed: %d %+v", resp.StatusCode, data)
+	}
+	updMap := data["update"].(map[string]any)
+	if updMap["update_available"] != true || updMap["latest_version"] != "1.2.0" {
+		t.Fatalf("expected v1.2.0 available, got %+v", updMap)
+	}
+
+	resp, data = doJSON(t, http.MethodPost, ts.URL+"/api/update/apply", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/update/apply failed: %d %+v", resp.StatusCode, data)
+	}
+	if data["restarting"] != true {
+		t.Fatalf("expected restarting=true, got %+v", data)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if !restarted.Load() {
+		t.Fatal("expected restart hook to be invoked after update")
+	}
+	got, _ := os.ReadFile(exePath)
+	if string(got) != string(payload) {
+		t.Fatalf("expected updated binary bytes, got %q", string(got))
 	}
 }

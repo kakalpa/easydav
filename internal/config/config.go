@@ -41,6 +41,8 @@ type Config struct {
 	EnableCORS       bool   `json:"enable_cors"`
 	MaxUploadMB      int64  `json:"max_upload_mb"`
 	AutoStart        bool   `json:"auto_start"`
+	CheckUpdates     bool   `json:"check_updates"`
+	AutoUpdate       bool   `json:"auto_update"`
 	TLSEnabled       bool   `json:"tls_enabled"`
 	TLSCertFile      string `json:"tls_cert_file"`
 	TLSKeyFile       string `json:"tls_key_file"`
@@ -61,6 +63,8 @@ type PublicConfig struct {
 	EnableCORS       bool         `json:"enable_cors"`
 	MaxUploadMB      int64        `json:"max_upload_mb"`
 	AutoStart        bool         `json:"auto_start"`
+	CheckUpdates     bool         `json:"check_updates"`
+	AutoUpdate       bool         `json:"auto_update"`
 	TLSEnabled       bool         `json:"tls_enabled"`
 	TLSCertFile      string       `json:"tls_cert_file"`
 	TLSKeyFile       string       `json:"tls_key_file"`
@@ -110,6 +114,8 @@ func Default() *Config {
 		EnableCORS:       false,
 		MaxUploadMB:      512,
 		AutoStart:        false,
+		CheckUpdates:     true,
+		AutoUpdate:       false,
 		TLSEnabled:       false,
 		UIMode:           "simple",
 		Users:            []User{},
@@ -200,6 +206,8 @@ func (c *Config) ToPublic() PublicConfig {
 		EnableCORS:       c.EnableCORS,
 		MaxUploadMB:      c.MaxUploadMB,
 		AutoStart:        c.AutoStart,
+		CheckUpdates:     c.CheckUpdates,
+		AutoUpdate:       c.AutoUpdate,
 		TLSEnabled:       c.TLSEnabled,
 		TLSCertFile:      c.TLSCertFile,
 		TLSKeyFile:       c.TLSKeyFile,

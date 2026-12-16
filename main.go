@@ -7,9 +7,11 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,12 +21,15 @@ import (
 	"easydav/internal/netinfo"
 	"easydav/internal/service"
 	"easydav/internal/ui"
+	"easydav/internal/updater"
 )
 
 // Version is set at build time via -ldflags "-X main.Version=..."
 var Version = "1.0.0"
 
 func main() {
+	updater.CleanupOldBinary()
+
 	uiPortFlag := flag.Int("ui-port", 8080, "Local port for the EasyDAV Control Panel UI (bound to 127.0.0.1)")
 	dirFlag := flag.String("dir", "", "Override shared folder path")
 	portFlag := flag.Int("port", 0, "Override WebDAV server port")
@@ -33,6 +38,8 @@ func main() {
 	noBrowserFlag := flag.Bool("no-browser", false, "Do not automatically open the Control Panel in a browser")
 	configFlag := flag.String("config", "", "Custom path to config.json")
 	serviceFlag := flag.String("service", "", "Manage background service: install, uninstall, status, start, stop, restart")
+	checkUpdateFlag := flag.Bool("check-update", false, "Check if a newer EasyDAV release is available and exit")
+	updateFlag := flag.Bool("update", false, "Download and install the latest EasyDAV release and exit")
 	versionFlag := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
@@ -41,7 +48,19 @@ func main() {
 		return
 	}
 
-	// Support both `easydav service <action>` and `easydav --service <action>` (and flags after `service <action>`).
+	updMgr := updater.NewManager(Version)
+
+	// Support `easydav update [--check]` as well as `--update` / `--check-update`.
+	if *checkUpdateFlag || *updateFlag || (flag.NArg() >= 1 && flag.Arg(0) == "update") {
+		checkOnly := *checkUpdateFlag
+		if flag.NArg() >= 2 && (flag.Arg(1) == "--check" || flag.Arg(1) == "check") {
+			checkOnly = true
+		}
+		runUpdateCommand(updMgr, checkOnly)
+		return
+	}
+
+	// Support both `easydav service <action>` and `easydav --service <action>`.
 	serviceAction := strings.TrimSpace(*serviceFlag)
 	if serviceAction == "" && flag.NArg() >= 1 && flag.Arg(0) == "service" {
 		if flag.NArg() < 2 {
@@ -120,6 +139,47 @@ func main() {
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 
+	var restartOnce sync.Once
+	restartSelf := func() {
+		restartOnce.Do(func() {
+			wasRunning := davMgr.IsRunning()
+			_ = davMgr.Stop()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = httpSrv.Shutdown(ctx)
+			cancel()
+
+			exe, err := os.Executable()
+			if err != nil {
+				log.Printf("EasyDAV: update applied; please restart EasyDAV manually: %v", err)
+				os.Exit(0)
+			}
+			if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+				exe = resolved
+			}
+
+			args := []string{
+				"--no-browser",
+				"--ui-port", fmt.Sprintf("%d", actualPort),
+				"--config", cfgPath,
+			}
+			if wasRunning {
+				args = append(args, "--autostart")
+			}
+			cmd := exec.Command(exe, args...)
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			if err := cmd.Start(); err != nil {
+				log.Printf("EasyDAV: update applied; failed to relaunch automatically: %v", err)
+			}
+			os.Exit(0)
+		})
+	}
+	adminSrv.SetUpdater(updMgr, restartSelf)
+
+	// Background update checker (and optional automatic installer).
+	stopUpdater := make(chan struct{})
+	go runBackgroundUpdateLoop(stopUpdater, updMgr, cfgPath, restartSelf)
+
 	fmt.Println("==========================================")
 	fmt.Printf("  EasyDAV %s — Cross-Platform WebDAV UI\n", Version)
 	fmt.Println("==========================================")
@@ -145,11 +205,102 @@ func main() {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	<-sigCh
 
+	close(stopUpdater)
 	fmt.Println("\nShutting down EasyDAV...")
 	_ = davMgr.Stop()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(ctx)
+}
+
+func runBackgroundUpdateLoop(stop <-chan struct{}, updMgr *updater.Manager, cfgPath string, restartSelf func()) {
+	checkOnce := func() {
+		cfg, err := config.Load(cfgPath)
+		if err != nil || !cfg.CheckUpdates {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		st, err := updMgr.Check(ctx)
+		if err != nil || !st.UpdateAvailable {
+			return
+		}
+		log.Printf("EasyDAV: update available: v%s (current v%s)", st.LatestVersion, st.CurrentVersion)
+		if cfg.AutoUpdate {
+			log.Printf("EasyDAV: auto-update enabled — downloading v%s...", st.LatestVersion)
+			applyCtx, applyCancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			res, err := updMgr.Apply(applyCtx)
+			applyCancel()
+			if err != nil {
+				log.Printf("EasyDAV: auto-update failed: %v", err)
+				return
+			}
+			if res.Updated {
+				log.Printf("EasyDAV: updated to v%s — restarting...", res.ToVersion)
+				restartSelf()
+			}
+		}
+	}
+
+	select {
+	case <-time.After(2 * time.Second):
+		checkOnce()
+	case <-stop:
+		return
+	}
+
+	ticker := time.NewTicker(12 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			checkOnce()
+		case <-stop:
+			return
+		}
+	}
+}
+
+func runUpdateCommand(updMgr *updater.Manager, checkOnly bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	fmt.Printf("EasyDAV %s — checking for updates...\n", Version)
+	st, err := updMgr.Check(ctx)
+	if err != nil {
+		log.Fatalf("Update check failed: %v", err)
+	}
+	if !st.UpdateAvailable {
+		fmt.Printf("You are already on the latest version (v%s).\n", st.CurrentVersion)
+		return
+	}
+
+	fmt.Printf("New version available: v%s (current: v%s)\n", st.LatestVersion, st.CurrentVersion)
+	if st.ReleaseURL != "" {
+		fmt.Printf("Release notes: %s\n", st.ReleaseURL)
+	}
+	if checkOnly {
+		return
+	}
+
+	fmt.Printf("Downloading %s and verifying SHA-256 checksum...\n", st.AssetName)
+	res, err := updMgr.Apply(ctx)
+	if err != nil {
+		log.Fatalf("Update failed: %v", err)
+	}
+	if res.Updated {
+		fmt.Printf("Updated EasyDAV from v%s to v%s (%s).\n", res.FromVersion, res.ToVersion, res.ExecPath)
+		svcMgr := service.NewManager()
+		if svcSt := svcMgr.Status(); svcSt.Installed && svcSt.Running {
+			fmt.Println("Restarting EasyDAV background service...")
+			if _, err := svcMgr.Restart(); err != nil {
+				fmt.Printf("Note: restart your background service manually (%v).\n", err)
+			} else {
+				fmt.Println("Background service restarted with the new version.")
+			}
+		}
+	}
 }
 
 func printServiceUsage() {

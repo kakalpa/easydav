@@ -24,6 +24,10 @@
       </div>
 
       <div class="topbar-controls">
+        <button type="button" class="btn btn-sm" id="btnHeaderUpdate" title="Check GitHub for newer EasyDAV releases">
+          Check Updates
+        </button>
+
         <div class="mode-switch" role="group" aria-label="Experience level">
           <button type="button" class="mode-btn active" id="btnModeSimple" title="Clean, guided setup for everyday file sharing">
             Simple
@@ -41,6 +45,19 @@
   </header>
 
   <main class="container">
+    <!-- Update Available Banner -->
+    <section class="callout callout-info hidden" id="updateBanner" style="margin-top: 0; margin-bottom: 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+      <div>
+        <strong id="updateBannerTitle">A new version of EasyDAV is available!</strong>
+        <div class="small" id="updateBannerSub" style="margin-top: 2px;"></div>
+      </div>
+      <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+        <a class="btn btn-sm" id="updateBannerLink" href="#" target="_blank" rel="noopener">Release Notes ↗</a>
+        <button type="button" class="btn btn-sm btn-primary" id="btnBannerUpdateNow">Update &amp; Restart</button>
+        <button type="button" class="btn btn-sm btn-ghost" id="btnDismissUpdate" title="Dismiss">✕</button>
+      </div>
+    </section>
+
     <!-- Hero Status Banner -->
     <section class="hero-card" id="heroCard">
       <div class="hero-left">
@@ -501,6 +518,43 @@
             <div class="code-block" style="margin-top: 12px;">
               <code id="advServiceCliCmd">easydav service install</code>
               <button type="button" class="btn btn-sm" id="btnCopyServiceCli">Copy CLI</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Software Updates <span class="badge badge-neutral" id="advUpdateBadge">Up to date</span></h2>
+                <p class="card-desc">Check GitHub Releases and verify downloads with SHA-256 before updating.</p>
+              </div>
+            </div>
+            <div class="field small">
+              <div><strong>Installed version:</strong> <code id="advUpdateCurrent">—</code> · <strong>Latest:</strong> <code id="advUpdateLatest">—</code></div>
+              <div class="muted" style="margin-top: 4px;" id="advUpdateMeta">Not checked yet.</div>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-label">Check for updates automatically</div>
+                <div class="toggle-sub">Checks GitHub Releases on startup and every 12 hours.</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="chkAdvCheckUpdates" checked>
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-label">Install updates automatically</div>
+                <div class="toggle-sub">Automatically download, SHA-256 verify, apply, and restart when a new version is released.</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="chkAdvAutoUpdate">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px;">
+              <button type="button" class="btn" id="btnAdvCheckUpdate">Check Now</button>
+              <button type="button" class="btn btn-primary hidden" id="btnAdvApplyUpdate">Update &amp; Restart Now</button>
             </div>
           </div>
 
