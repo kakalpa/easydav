@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Solid flat graphite tile (no gradients, no glow) -->
+  <rect x="8" y="8" width="240" height="240" rx="44" fill="#1C2430"/>
+  <rect x="12" y="12" width="232" height="232" rx="40" fill="none" stroke="#303D4F" stroke-width="4"/>
+
+  <!-- Classic geometric folder silhouette -->
+  <path d="M48 76 C48 67 55 60 64 60 L108 60 C114 60 119 63 122 68 L130 80 L192 80 C201 80 208 87 208 96 L208 182 C208 191 201 198 192 198 L64 198 C55 198 48 191 48 182 Z" fill="#F4F6F8"/>
+
+  <!-- Subtle folder crease -->
+  <rect x="48" y="96" width="160" height="6" fill="#DCE2E8"/>
+
+  <!-- Bold signal-orange bidirectional transfer mark -->
+  <!-- Right arrow -->
+  <path d="M84 122 L146 122 L146 110 L174 130 L146 150 L146 138 L84 138 Z" fill="#E85D22"/>
+  <!-- Left arrow -->
+  <path d="M172 164 L110 164 L110 152 L82 172 L110 192 L110 180 L172 180 Z" fill="#1C2430"/>
+</svg>

@@ -18,6 +18,9 @@ func TestEmbeddedAssetsPresent(t *testing.T) {
 		"app.js",
 		"share.js",
 		"qrcode.js",
+		"logo.svg",
+		"favicon.ico",
+		"icon-256.png",
 	}
 	for _, name := range required {
 		data, err := fs.ReadFile(assets, name)

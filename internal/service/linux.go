@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"easydav/internal/ui"
 )
 
 const linuxServiceName = "easydav.service"
@@ -62,10 +65,26 @@ func RenderXDGDesktopEntry(opts Options) string {
 Type=Application
 Name=EasyDAV
 Comment=Cross-Platform WebDAV Server
+Icon=easydav
 Exec=%s
 Terminal=false
 X-GNOME-Autostart-enabled=true
 `, strings.Join(parts, " "))
+}
+
+func (m *Manager) installLinuxIcon() {
+	assets, err := ui.Assets()
+	if err != nil {
+		return
+	}
+	data, err := fs.ReadFile(assets, "icon-256.png")
+	if err != nil || len(data) == 0 {
+		return
+	}
+	iconPath := filepath.Join(m.homeDir, ".local", "share", "icons", "hicolor", "256x256", "apps", "easydav.png")
+	if err := os.MkdirAll(filepath.Dir(iconPath), 0o755); err == nil {
+		_ = os.WriteFile(iconPath, data, 0o644)
+	}
 }
 
 func (m *Manager) hasSystemdUser(ctx context.Context) bool {
@@ -145,6 +164,7 @@ func extractExecPathFromUnit(unit string) string {
 }
 
 func (m *Manager) installLinux(ctx context.Context, opts Options) error {
+	m.installLinuxIcon()
 	if m.hasSystemdUser(ctx) {
 		unitPath := m.linuxUnitPath()
 		if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {

@@ -214,6 +214,10 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	case strings.HasSuffix(reqPath, ".svg"):
 		w.Header().Set("Content-Type", "image/svg+xml")
+	case strings.HasSuffix(reqPath, ".ico"):
+		w.Header().Set("Content-Type", "image/x-icon")
+	case strings.HasSuffix(reqPath, ".png"):
+		w.Header().Set("Content-Type", "image/png")
 	}
 	_, _ = w.Write(data)
 }
