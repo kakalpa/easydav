@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,9 @@ import (
 	"easydav/internal/config"
 	"easydav/internal/filesvc"
 	"easydav/internal/netinfo"
+	"easydav/internal/ratelimit"
+	"easydav/internal/sharelinks"
+	"easydav/internal/trash"
 )
 
 const maxLogEntries = 200
@@ -38,7 +42,7 @@ type LogEntry struct {
 	ClientIP   string    `json:"client_ip"`
 	DurationMs int64     `json:"duration_ms"`
 	Bytes      int64     `json:"bytes"`
-	Kind       string    `json:"kind"` // "webdav" or "browser"
+	Kind       string    `json:"kind"` // "webdav", "browser", or "share"
 }
 
 // URLInfo describes connection URLs for the running (or configured) server.
@@ -60,6 +64,7 @@ type Status struct {
 	Port         int        `json:"port"`
 	Prefix       string     `json:"prefix"`
 	SharedDir    string     `json:"shared_dir"`
+	ShareCount   int        `json:"share_count"`
 	AuthEnabled  bool       `json:"auth_enabled"`
 	ReadOnly     bool       `json:"read_only"`
 	TLSEnabled   bool       `json:"tls_enabled"`
@@ -76,6 +81,9 @@ type Manager struct {
 	listener     net.Listener
 	cfg          *config.Config
 	lockSystem   webdav.LockSystem
+	trashMgr     *trash.Manager
+	linkStore    *sharelinks.Store
+	limiter      *ratelimit.Limiter
 	running      bool
 	startedAt    time.Time
 	lastError    string
@@ -93,10 +101,33 @@ type Manager struct {
 func NewManager(uiAssets fs.FS) *Manager {
 	return &Manager{
 		lockSystem: webdav.NewMemLS(),
+		limiter:    ratelimit.New(true, 10, 5*time.Minute),
 		uiFS:       uiAssets,
 		logs:       make([]LogEntry, 0, maxLogEntries),
 		logSubs:    make(map[chan LogEntry]struct{}),
 	}
+}
+
+// SetExtras attaches optional Trash, ShareLinks, and RateLimiter dependencies.
+func (m *Manager) SetExtras(trashMgr *trash.Manager, linkStore *sharelinks.Store, limiter *ratelimit.Limiter) {
+	m.mu.Lock()
+	if trashMgr != nil {
+		m.trashMgr = trashMgr
+	}
+	if linkStore != nil {
+		m.linkStore = linkStore
+	}
+	if limiter != nil {
+		m.limiter = limiter
+	}
+	m.mu.Unlock()
+}
+
+// Limiter returns the active brute-force rate limiter.
+func (m *Manager) Limiter() *ratelimit.Limiter {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.limiter
 }
 
 // Start launches the WebDAV server using a snapshot of cfg.
@@ -117,14 +148,23 @@ func (m *Manager) Start(cfg *config.Config) error {
 		return err
 	}
 
-	if err := os.MkdirAll(snap.SharedDir, 0o755); err != nil {
-		m.lastError = fmt.Sprintf("cannot access shared folder: %v", err)
-		return fmt.Errorf("create shared dir: %w", err)
-	}
-	st, err := os.Stat(snap.SharedDir)
-	if err != nil || !st.IsDir() {
-		m.lastError = "shared path is not a readable folder"
-		return errors.New(m.lastError)
+	if len(snap.Shares) == 0 {
+		if err := os.MkdirAll(snap.SharedDir, 0o755); err != nil {
+			m.lastError = fmt.Sprintf("cannot access shared folder: %v", err)
+			return fmt.Errorf("create shared dir: %w", err)
+		}
+		st, err := os.Stat(snap.SharedDir)
+		if err != nil || !st.IsDir() {
+			m.lastError = "shared path is not a readable folder"
+			return errors.New(m.lastError)
+		}
+	} else {
+		for _, sh := range snap.Shares {
+			if err := os.MkdirAll(sh.Path, 0o755); err != nil {
+				m.lastError = fmt.Sprintf("cannot access shared folder %q (%s): %v", sh.Name, sh.Path, err)
+				return fmt.Errorf("create share dir %s: %w", sh.Name, err)
+			}
+		}
 	}
 
 	var tlsCfg *tls.Config
@@ -142,6 +182,10 @@ func (m *Manager) Start(cfg *config.Config) error {
 			MinVersion:   tls.VersionTLS12,
 			Certificates: []tls.Certificate{cert},
 		}
+	}
+
+	if m.limiter != nil {
+		m.limiter.Configure(snap.RateLimitEnabled, snap.RateLimitMaxAttempts, time.Duration(snap.RateLimitWindowMin)*time.Minute)
 	}
 
 	addr := fmt.Sprintf("%s:%d", snap.Host, snap.Port)
@@ -244,6 +288,11 @@ func (m *Manager) Status(fallback *config.Config) Status {
 		uptime = int64(time.Since(startedAt).Seconds())
 	}
 
+	shareCount := len(cfg.Shares)
+	if shareCount == 0 {
+		shareCount = 1
+	}
+
 	return Status{
 		Running:      running,
 		StartedAt:    startedPtr,
@@ -253,6 +302,7 @@ func (m *Manager) Status(fallback *config.Config) Status {
 		Port:         cfg.Port,
 		Prefix:       cfg.Prefix,
 		SharedDir:    cfg.SharedDir,
+		ShareCount:   shareCount,
 		AuthEnabled:  cfg.AuthEnabled,
 		ReadOnly:     cfg.ReadOnly,
 		TLSEnabled:   cfg.TLSEnabled,
@@ -353,7 +403,6 @@ func (m *Manager) recordLog(entry LogEntry) {
 		select {
 		case ch <- entry:
 		default:
-			// Drop if subscriber is slow.
 		}
 	}
 	m.logMu.Unlock()
@@ -379,10 +428,18 @@ func (sr *statusRecorder) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func clientIPFromReq(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
 func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		sr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		clientIP := clientIPFromReq(r)
 
 		// Optional CORS support for browser-based external WebDAV clients.
 		if cfg.EnableCORS {
@@ -399,16 +456,31 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 		// Always announce WebDAV capabilities for Finder & Windows Explorer.
 		sr.Header().Set("MS-Author-Via", "DAV")
 
-		// Static assets for the shared web file browser can load cleanly while API/HTML stay protected.
+		// Static assets for the shared web file browser & public share pages.
 		if strings.HasPrefix(r.URL.Path, "/_ui/assets/") {
 			m.serveShareAsset(sr, r)
 			return
 		}
 
-		// Authenticate if enabled.
+		// Temporary public share links: /s/<token>
+		if strings.HasPrefix(r.URL.Path, "/s/") {
+			m.handlePublicShareLink(sr, r, cfg, clientIP)
+			m.logRequest(start, r, sr, "share-link", "share")
+			return
+		}
+
+		// Authenticate if enabled (with brute-force rate limiting).
 		var authedUser *config.User
 		username := "guest"
 		if cfg.AuthEnabled {
+			if m.limiter != nil {
+				if blocked, retryAfter := m.limiter.Check(clientIP); blocked {
+					sr.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
+					http.Error(sr, fmt.Sprintf("Too many failed login attempts. Try again in %d seconds.", retryAfter), http.StatusTooManyRequests)
+					m.logRequest(start, r, sr, "blocked", "webdav")
+					return
+				}
+			}
 			u, p, ok := r.BasicAuth()
 			if !ok {
 				sr.Header().Set("WWW-Authenticate", `Basic realm="EasyDAV"`)
@@ -418,37 +490,45 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 			}
 			user, valid := cfg.Authenticate(u, p)
 			if !valid {
+				if m.limiter != nil {
+					if blocked, retryAfter := m.limiter.RecordFailure(clientIP); blocked {
+						sr.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
+						http.Error(sr, fmt.Sprintf("Too many failed login attempts. Try again in %d seconds.", retryAfter), http.StatusTooManyRequests)
+						m.logRequest(start, r, sr, u, "webdav")
+						return
+					}
+				}
 				sr.Header().Set("WWW-Authenticate", `Basic realm="EasyDAV"`)
 				http.Error(sr, "Invalid username or password", http.StatusUnauthorized)
 				m.logRequest(start, r, sr, u, "webdav")
 				return
 			}
+			if m.limiter != nil {
+				m.limiter.RecordSuccess(clientIP)
+			}
 			authedUser = user
 			username = user.Username
 		}
 
-		// Resolve per-user root directory & read-only status.
-		userRoot := cfg.SharedDir
+		// Resolve per-user MountSet & read-only status.
+		subPath := "/"
 		readOnly := cfg.ReadOnly
 		if authedUser != nil {
 			if authedUser.ReadOnly {
 				readOnly = true
 			}
-			if sub := config.NormalizeSubPath(authedUser.SubPath); sub != "/" {
-				joined, err := filesvc.SafeJoin(cfg.SharedDir, sub)
-				if err != nil {
-					http.Error(sr, "Invalid user folder scope", http.StatusForbidden)
-					m.logRequest(start, r, sr, username, "webdav")
-					return
-				}
-				_ = os.MkdirAll(joined, 0o755)
-				userRoot = joined
-			}
+			subPath = authedUser.SubPath
+		}
+		ms, err := filesvc.NewMountSet(cfg, subPath)
+		if err != nil {
+			http.Error(sr, "Invalid user folder scope", http.StatusForbidden)
+			m.logRequest(start, r, sr, username, "webdav")
+			return
 		}
 
 		// Shared Web File Browser API endpoints.
 		if cfg.EnableWebBrowser && strings.HasPrefix(r.URL.Path, "/_ui/api/") {
-			m.handleShareAPI(sr, r, cfg, userRoot, username, readOnly)
+			m.handleShareAPI(sr, r, cfg, ms, username, readOnly)
 			m.logRequest(start, r, sr, username, "browser")
 			return
 		}
@@ -475,13 +555,11 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 			r.Body = http.MaxBytesReader(sr, r.Body, cfg.MaxUploadMB*1024*1024)
 		}
 
-		// Choose active WebDAV prefix: match configured prefix if targeted, else root "".
 		handlerPrefix := ""
 		if isPrefixMatch {
 			handlerPrefix = prefix
 		}
 
-		// Special case: OPTIONS should clearly advertise WebDAV compliance.
 		if r.Method == http.MethodOptions {
 			sr.Header().Set("DAV", "1, 2")
 			if readOnly {
@@ -491,9 +569,13 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 			}
 		}
 
+		m.mu.RLock()
+		trashMgr := m.trashMgr
+		m.mu.RUnlock()
+
 		davHandler := &webdav.Handler{
 			Prefix:     handlerPrefix,
-			FileSystem: newFilteredFS(userRoot, cfg.ShowHidden),
+			FileSystem: newMountWebDAVFS(ms, cfg.ShowHidden, trashMgr, cfg.TrashEnabled, username),
 			LockSystem: m.lockSystem,
 		}
 		davHandler.ServeHTTP(sr, r)
@@ -502,17 +584,13 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 }
 
 func (m *Manager) logRequest(start time.Time, r *http.Request, sr *statusRecorder, user, kind string) {
-	ip := r.RemoteAddr
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		ip = host
-	}
 	m.recordLog(LogEntry{
 		Time:       time.Now().UTC(),
 		Method:     r.Method,
 		Path:       r.URL.Path,
 		Status:     sr.status,
 		User:       user,
-		ClientIP:   ip,
+		ClientIP:   clientIPFromReq(r),
 		DurationMs: time.Since(start).Milliseconds(),
 		Bytes:      sr.bytes,
 		Kind:       kind,
@@ -580,7 +658,7 @@ func (m *Manager) serveShareAsset(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *config.Config, userRoot, username string, readOnly bool) {
+func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *config.Config, ms *filesvc.MountSet, username string, readOnly bool) {
 	action := strings.TrimPrefix(r.URL.Path, "/_ui/api/")
 	switch action {
 	case "info":
@@ -588,25 +666,30 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 			"user":          username,
 			"read_only":     readOnly,
 			"auth_enabled":  cfg.AuthEnabled,
+			"trash_enabled": cfg.TrashEnabled,
+			"is_multi":      ms.IsMulti(),
 			"max_upload_mb": cfg.MaxUploadMB,
 			"dav_prefix":    cfg.Prefix,
 		})
 
 	case "list":
 		rel := r.URL.Query().Get("path")
-		entries, err := filesvc.List(userRoot, rel, cfg.ShowHidden)
+		entries, err := ms.List(rel, cfg.ShowHidden)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		_, mountRO, isVRoot, _ := ms.Resolve(rel)
 		writeJSON(w, http.StatusOK, map[string]any{
-			"path":    filesvc.CleanRel(rel),
-			"entries": entries,
+			"path":            filesvc.CleanRel(rel),
+			"entries":         entries,
+			"read_only":       readOnly || mountRO || isVRoot,
+			"is_virtual_root": isVRoot,
 		})
 
 	case "download":
 		rel := r.URL.Query().Get("path")
-		full, info, err := filesvc.ResolveFile(userRoot, rel, cfg.ShowHidden)
+		full, info, err := ms.ResolveFile(rel, cfg.ShowHidden)
 		if err != nil || info.IsDir() {
 			http.Error(w, "File not found", http.StatusNotFound)
 			return
@@ -615,6 +698,39 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", info.Name()))
 		}
 		http.ServeFile(w, r, full)
+
+	case "zip":
+		var paths []string
+		if r.Method == http.MethodPost {
+			var req struct {
+				Paths []string `json:"paths"`
+			}
+			if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				paths = req.Paths
+			} else {
+				_ = r.ParseForm()
+				paths = r.Form["path"]
+			}
+		} else {
+			if p := r.URL.Query().Get("path"); p != "" {
+				paths = []string{p}
+			}
+		}
+		if len(paths) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "No files or folders selected")
+			return
+		}
+		zipName := "easydav-files.zip"
+		if len(paths) == 1 {
+			base := path.Base(filesvc.CleanRel(paths[0]))
+			if base != "" && base != "/" && base != "." {
+				zipName = base + ".zip"
+			}
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", zipName))
+		_ = ms.StreamZIP(w, paths, cfg.ShowHidden)
 
 	case "upload":
 		if r.Method != http.MethodPost {
@@ -637,6 +753,7 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 		}
 		dirRel := r.URL.Query().Get("path")
 		var uploaded []string
+		var pendingRelPath string
 		for {
 			part, err := mr.NextPart()
 			if errors.Is(err, io.EOF) {
@@ -646,21 +763,34 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 				writeJSONError(w, http.StatusBadRequest, err.Error())
 				return
 			}
+			if part.FormName() == "rel_path" && part.FileName() == "" {
+				b, _ := io.ReadAll(io.LimitReader(part, 4096))
+				pendingRelPath = strings.TrimSpace(string(b))
+				_ = part.Close()
+				continue
+			}
 			if part.FileName() == "" {
 				_ = part.Close()
 				continue
 			}
-			_, err = filesvc.SaveUpload(userRoot, dirRel, part.FileName(), part, maxBytes)
+			targetName := part.FileName()
+			if pendingRelPath != "" {
+				targetName = pendingRelPath
+				pendingRelPath = ""
+			}
+			_, err = ms.SaveUpload(dirRel, targetName, part, maxBytes)
 			_ = part.Close()
 			if err != nil {
 				status := http.StatusBadRequest
 				if errors.Is(err, filesvc.ErrTooLarge) {
 					status = http.StatusRequestEntityTooLarge
+				} else if errors.Is(err, filesvc.ErrReadOnly) {
+					status = http.StatusForbidden
 				}
 				writeJSONError(w, status, err.Error())
 				return
 			}
-			uploaded = append(uploaded, part.FileName())
+			uploaded = append(uploaded, targetName)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"uploaded": uploaded})
 
@@ -681,7 +811,7 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 			writeJSONError(w, http.StatusBadRequest, "Invalid JSON")
 			return
 		}
-		created, err := filesvc.CreateDir(userRoot, req.Path, req.Name)
+		created, err := ms.CreateDir(req.Path, req.Name)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -705,7 +835,7 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 			writeJSONError(w, http.StatusBadRequest, "Invalid JSON")
 			return
 		}
-		newRel, err := filesvc.Rename(userRoot, req.Path, req.NewName)
+		newRel, err := ms.Rename(req.Path, req.NewName)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -722,21 +852,221 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 			return
 		}
 		var req struct {
-			Path string `json:"path"`
+			Path  string   `json:"path"`
+			Paths []string `json:"paths"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "Invalid JSON")
 			return
 		}
-		if err := filesvc.Delete(userRoot, req.Path); err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
+		targets := req.Paths
+		if len(targets) == 0 && req.Path != "" {
+			targets = []string{req.Path}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		m.mu.RLock()
+		trashMgr := m.trashMgr
+		m.mu.RUnlock()
+		for _, t := range targets {
+			if err := ms.Delete(t, trashMgr, cfg.TrashEnabled, username); err != nil {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "trashed": cfg.TrashEnabled && trashMgr != nil})
 
 	default:
 		writeJSONError(w, http.StatusNotFound, "Unknown API endpoint")
 	}
+}
+
+// handlePublicShareLink serves temporary public share links at /s/<token>.
+func (m *Manager) handlePublicShareLink(w http.ResponseWriter, r *http.Request, cfg *config.Config, clientIP string) {
+	m.mu.RLock()
+	store := m.linkStore
+	limiter := m.limiter
+	m.mu.RUnlock()
+
+	if store == nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	rest := strings.TrimPrefix(r.URL.Path, "/s/")
+	parts := strings.SplitN(rest, "/", 2)
+	token := strings.TrimSpace(parts[0])
+	if token == "" {
+		http.NotFound(w, r)
+		return
+	}
+
+	link, ok := store.Get(token)
+	if !ok {
+		renderSimpleSharePage(w, http.StatusNotFound, "Link Not Found", "This share link does not exist or has been revoked.")
+		return
+	}
+	if link.IsExpired() {
+		renderSimpleSharePage(w, http.StatusGone, "Link Expired", "This temporary share link has expired or reached its maximum download limit.")
+		return
+	}
+
+	// Check optional password protection (rate-limited).
+	if link.PasswordHash != "" {
+		if limiter != nil {
+			if blocked, retryAfter := limiter.Check(clientIP); blocked {
+				w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
+				renderSimpleSharePage(w, http.StatusTooManyRequests, "Too Many Attempts", fmt.Sprintf("Please wait %d seconds before trying again.", retryAfter))
+				return
+			}
+		}
+		provided := r.URL.Query().Get("pw")
+		if provided == "" && r.Method == http.MethodPost {
+			_ = r.ParseForm()
+			provided = r.FormValue("pw")
+		}
+		if provided == "" {
+			if c, err := r.Cookie("easydav_share_" + token); err == nil {
+				provided = c.Value
+			}
+		}
+		if provided == "" {
+			renderSharePasswordPrompt(w, link.Label, "")
+			return
+		}
+		if !link.CheckPassword(provided) {
+			if limiter != nil {
+				limiter.RecordFailure(clientIP)
+			}
+			renderSharePasswordPrompt(w, link.Label, "Incorrect password. Please try again.")
+			return
+		}
+		if limiter != nil {
+			limiter.RecordSuccess(clientIP)
+		}
+		if r.Method == http.MethodPost {
+			http.SetCookie(w, &http.Cookie{
+				Name:     "easydav_share_" + token,
+				Value:    provided,
+				Path:     "/s/" + token,
+				HttpOnly: true,
+				SameSite: http.SameSiteLaxMode,
+				MaxAge:   3600,
+			})
+			http.Redirect(w, r, "/s/"+token, http.StatusSeeOther)
+			return
+		}
+	}
+
+	ms, err := filesvc.NewMountSet(cfg, "/")
+	if err != nil {
+		renderSimpleSharePage(w, http.StatusInternalServerError, "Unavailable", "Shared folder configuration error.")
+		return
+	}
+
+	full, info, err := ms.ResolveFile(link.Path, cfg.ShowHidden)
+	if err != nil {
+		renderSimpleSharePage(w, http.StatusNotFound, "File Missing", "The shared file or folder is no longer available.")
+		return
+	}
+
+	// Single file share link
+	if !info.IsDir() {
+		if r.URL.Query().Get("dl") == "1" {
+			store.RecordDownload(token)
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", info.Name()))
+			http.ServeFile(w, r, full)
+			return
+		}
+		dlURL := "/s/" + url.PathEscape(token) + "?dl=1"
+		if pw := r.URL.Query().Get("pw"); pw != "" {
+			dlURL += "&pw=" + url.QueryEscape(pw)
+		}
+		renderFileSharePage(w, link.Label, info.Name(), info.Size(), dlURL)
+		return
+	}
+
+	// Folder share link: support ?zip=1, ?file=<subpath>, or folder listing HTML
+	if r.URL.Query().Get("zip") == "1" {
+		store.RecordDownload(token)
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", info.Name()+".zip"))
+		_ = ms.StreamZIP(w, []string{link.Path}, cfg.ShowHidden)
+		return
+	}
+
+	if sub := r.URL.Query().Get("file"); sub != "" {
+		subClean := filesvc.CleanRel(sub)
+		targetRel := path.Join(filesvc.CleanRel(link.Path), strings.TrimPrefix(subClean, "/"))
+		targetFull, targetInfo, err := ms.ResolveFile(targetRel, cfg.ShowHidden)
+		if err != nil || targetInfo.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		store.RecordDownload(token)
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", targetInfo.Name()))
+		http.ServeFile(w, r, targetFull)
+		return
+	}
+
+	subDir := filesvc.CleanRel(r.URL.Query().Get("sub"))
+	listRel := filesvc.CleanRel(link.Path)
+	if subDir != "/" {
+		listRel = path.Join(listRel, strings.TrimPrefix(subDir, "/"))
+	}
+	entries, err := ms.List(listRel, cfg.ShowHidden)
+	if err != nil {
+		renderSimpleSharePage(w, http.StatusNotFound, "Folder Not Found", err.Error())
+		return
+	}
+	renderFolderSharePage(w, token, link.Label, subDir, entries)
+}
+
+func renderSimpleSharePage(w http.ResponseWriter, status int, title, body string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s — EasyDAV</title><link rel="stylesheet" href="/_ui/assets/styles.css"></head><body><main class="container" style="max-width:560px;padding-top:60px;"><div class="card"><h1 class="hero-title">%s</h1><p class="muted">%s</p></div></main></body></html>`,
+		html.EscapeString(title), html.EscapeString(title), html.EscapeString(body))
+}
+
+func renderSharePasswordPrompt(w http.ResponseWriter, label, errMsg string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusUnauthorized)
+	errBlock := ""
+	if errMsg != "" {
+		errBlock = `<div class="callout callout-danger" style="margin-bottom:12px;">` + html.EscapeString(errMsg) + `</div>`
+	}
+	_, _ = fmt.Fprintf(w, `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Password Required — EasyDAV</title><link rel="stylesheet" href="/_ui/assets/styles.css"></head><body><main class="container" style="max-width:440px;padding-top:60px;"><div class="card"><h1 class="hero-title">🔒 %s</h1><p class="muted">Enter the password to access this shared item.</p>%s<form method="POST"><div class="field"><input class="input" type="password" name="pw" placeholder="Password" autofocus required></div><button class="btn btn-primary" type="submit" style="width:100%%;">Unlock</button></form></div></main></body></html>`,
+		html.EscapeString(label), errBlock)
+}
+
+func renderFileSharePage(w http.ResponseWriter, label, fileName string, size int64, dlURL string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = fmt.Fprintf(w, `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s — EasyDAV</title><link rel="stylesheet" href="/_ui/assets/styles.css"></head><body><main class="container" style="max-width:520px;padding-top:60px;"><div class="card" style="text-align:center;"><div style="font-size:44px;margin-bottom:8px;">📄</div><h1 class="hero-title">%s</h1><p class="muted small">%s · %d bytes</p><div style="margin-top:20px;"><a class="btn btn-lg btn-primary" href="%s">Download File</a></div></div></main></body></html>`,
+		html.EscapeString(label), html.EscapeString(label), html.EscapeString(fileName), size, html.EscapeString(dlURL))
+}
+
+func renderFolderSharePage(w http.ResponseWriter, token, label, subDir string, entries []filesvc.Entry) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	var rows strings.Builder
+	if subDir != "/" {
+		parent := path.Dir(subDir)
+		rows.WriteString(fmt.Sprintf(`<tr><td colspan="3"><a href="/s/%s?sub=%s">⬅ Up one folder</a></td></tr>`,
+			url.PathEscape(token), url.QueryEscape(parent)))
+	}
+	for _, e := range entries {
+		relInShare := path.Join(subDir, e.Name)
+		if e.IsDir {
+			rows.WriteString(fmt.Sprintf(`<tr><td>📁 <a href="/s/%s?sub=%s"><strong>%s</strong></a></td><td class="muted small">Folder</td><td style="text-align:right;"></td></tr>`,
+				url.PathEscape(token), url.QueryEscape(relInShare), html.EscapeString(e.Name)))
+		} else {
+			rows.WriteString(fmt.Sprintf(`<tr><td>📄 %s</td><td class="muted small">%d B</td><td style="text-align:right;"><a class="btn btn-sm btn-primary" href="/s/%s?file=%s">Download</a></td></tr>`,
+				html.EscapeString(e.Name), e.Size, url.PathEscape(token), url.QueryEscape(relInShare)))
+		}
+	}
+	if len(entries) == 0 {
+		rows.WriteString(`<tr><td colspan="3" class="empty-state">This shared folder is empty.</td></tr>`)
+	}
+	_, _ = fmt.Fprintf(w, `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s — EasyDAV</title><link rel="stylesheet" href="/_ui/assets/styles.css"></head><body><main class="container" style="max-width:820px;padding-top:32px;"><div class="card"><div class="card-header"><div><h1 class="hero-title">📁 %s</h1><p class="muted small">Temporary shared folder · %s</p></div><a class="btn btn-primary" href="/s/%s?zip=1">Download All as ZIP</a></div><div class="table-wrap"><table><thead><tr><th>Name</th><th style="width:120px;">Size</th><th style="width:130px;text-align:right;">Action</th></tr></thead><tbody>%s</tbody></table></div></div></main></body></html>`,
+		html.EscapeString(label), html.EscapeString(label), html.EscapeString(subDir), url.PathEscape(token), rows.String())
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -747,81 +1077,4 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
-}
-
-// filteredFS wraps webdav.Dir to hide dotfiles when showHidden is false.
-type filteredFS struct {
-	dir        webdav.Dir
-	showHidden bool
-}
-
-func newFilteredFS(root string, showHidden bool) webdav.FileSystem {
-	return &filteredFS{
-		dir:        webdav.Dir(filepath.Clean(root)),
-		showHidden: showHidden,
-	}
-}
-
-func (f *filteredFS) blocked(name string) bool {
-	return !f.showHidden && filesvc.HasHiddenSegment(name)
-}
-
-func (f *filteredFS) Mkdir(ctx context.Context, name string, perm os.FileMode) error {
-	if f.blocked(name) {
-		return os.ErrPermission
-	}
-	return f.dir.Mkdir(ctx, name, perm)
-}
-
-func (f *filteredFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
-	if f.blocked(name) {
-		return nil, os.ErrNotExist
-	}
-	file, err := f.dir.OpenFile(ctx, name, flag, perm)
-	if err != nil {
-		return nil, err
-	}
-	if f.showHidden {
-		return file, nil
-	}
-	return &filteredFile{File: file}, nil
-}
-
-func (f *filteredFS) RemoveAll(ctx context.Context, name string) error {
-	if f.blocked(name) {
-		return os.ErrPermission
-	}
-	return f.dir.RemoveAll(ctx, name)
-}
-
-func (f *filteredFS) Rename(ctx context.Context, oldName, newName string) error {
-	if f.blocked(oldName) || f.blocked(newName) {
-		return os.ErrPermission
-	}
-	return f.dir.Rename(ctx, oldName, newName)
-}
-
-func (f *filteredFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
-	if f.blocked(name) {
-		return nil, os.ErrNotExist
-	}
-	return f.dir.Stat(ctx, name)
-}
-
-type filteredFile struct {
-	webdav.File
-}
-
-func (ff *filteredFile) Readdir(count int) ([]os.FileInfo, error) {
-	entries, err := ff.File.Readdir(count)
-	if len(entries) == 0 {
-		return entries, err
-	}
-	out := make([]os.FileInfo, 0, len(entries))
-	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), ".") {
-			out = append(out, e)
-		}
-	}
-	return out, err
 }

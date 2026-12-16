@@ -20,8 +20,11 @@ import (
 	"easydav/internal/davserver"
 	"easydav/internal/filesvc"
 	"easydav/internal/netinfo"
+	"easydav/internal/ratelimit"
 	"easydav/internal/service"
+	"easydav/internal/sharelinks"
 	"easydav/internal/tlsgen"
+	"easydav/internal/trash"
 	"easydav/internal/updater"
 )
 
@@ -33,6 +36,9 @@ type Server struct {
 	dav         *davserver.Manager
 	svc         *service.Manager
 	upd         *updater.Manager
+	trashMgr    *trash.Manager
+	linkStore   *sharelinks.Store
+	limiter     *ratelimit.Limiter
 	restartHook func()
 	uiPort      int
 	uiFS        fs.FS
@@ -42,19 +48,47 @@ type Server struct {
 
 // NewServer constructs a Control Panel HTTP server.
 func NewServer(cfg *config.Config, cfgPath string, dav *davserver.Manager, uiFS fs.FS, version string) *Server {
+	cfgDir := filepath.Dir(cfgPath)
+	trashMgr := trash.NewManager(filepath.Join(cfgDir, "trash"))
+	linkStore := sharelinks.NewStore(filepath.Join(cfgDir, "sharelinks.json"))
+	limiter := dav.Limiter()
+	if limiter == nil {
+		limiter = ratelimit.New(cfg.RateLimitEnabled, cfg.RateLimitMaxAttempts, time.Duration(cfg.RateLimitWindowMin)*time.Minute)
+	}
+	dav.SetExtras(trashMgr, linkStore, limiter)
+
 	s := &Server{
-		cfg:     cfg,
-		cfgPath: cfgPath,
-		dav:     dav,
-		svc:     service.NewManager(),
-		upd:     updater.NewManager(version),
-		uiPort:  8080,
-		uiFS:    uiFS,
-		version: version,
-		mux:     http.NewServeMux(),
+		cfg:       cfg,
+		cfgPath:   cfgPath,
+		dav:       dav,
+		svc:       service.NewManager(),
+		upd:       updater.NewManager(version),
+		trashMgr:  trashMgr,
+		linkStore: linkStore,
+		limiter:   limiter,
+		uiPort:    8080,
+		uiFS:      uiFS,
+		version:   version,
+		mux:       http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetExtras replaces the shared Trash, ShareLinks, and RateLimiter managers.
+func (s *Server) SetExtras(trashMgr *trash.Manager, linkStore *sharelinks.Store, limiter *ratelimit.Limiter) {
+	s.mu.Lock()
+	if trashMgr != nil {
+		s.trashMgr = trashMgr
+	}
+	if linkStore != nil {
+		s.linkStore = linkStore
+	}
+	if limiter != nil {
+		s.limiter = limiter
+	}
+	s.mu.Unlock()
+	s.dav.SetExtras(trashMgr, linkStore, limiter)
 }
 
 // SetUpdater overrides the updater manager and optional self-restart callback.
@@ -101,10 +135,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/fs/mkdir", s.handleFSMkdir)
 	s.mux.HandleFunc("/api/files/list", s.handleFilesList)
 	s.mux.HandleFunc("/api/files/download", s.handleFilesDownload)
+	s.mux.HandleFunc("/api/files/zip", s.handleFilesZIP)
 	s.mux.HandleFunc("/api/files/upload", s.handleFilesUpload)
 	s.mux.HandleFunc("/api/files/mkdir", s.handleFilesMkdir)
 	s.mux.HandleFunc("/api/files/rename", s.handleFilesRename)
 	s.mux.HandleFunc("/api/files/delete", s.handleFilesDelete)
+	s.mux.HandleFunc("/api/trash", s.handleTrashList)
+	s.mux.HandleFunc("/api/trash/restore", s.handleTrashRestore)
+	s.mux.HandleFunc("/api/trash/delete", s.handleTrashDelete)
+	s.mux.HandleFunc("/api/trash/empty", s.handleTrashEmpty)
+	s.mux.HandleFunc("/api/shares", s.handleShares)
+	s.mux.HandleFunc("/api/shares/", s.handleShareByToken)
+	s.mux.HandleFunc("/api/security/ratelimit", s.handleRateLimitStatus)
+	s.mux.HandleFunc("/api/security/ratelimit/clear", s.handleRateLimitClear)
 	s.mux.HandleFunc("/api/tls/generate", s.handleTLSGenerate)
 	s.mux.HandleFunc("/api/service/status", s.handleServiceStatus)
 	s.mux.HandleFunc("/api/service/install", s.handleServiceInstall)
@@ -156,12 +199,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg := s.snapshotConfig()
 	hostname, _ := os.Hostname()
+	trashItems, _ := s.trashMgr.List()
+	links := s.linkStore.List()
+	var blockedCount int
+	if s.limiter != nil {
+		blockedCount = len(s.limiter.Blocked())
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":     s.dav.Status(cfg),
-		"config":     cfg.ToPublic(),
-		"service":    s.serviceManager().Status(),
-		"update":     s.updaterManager().Status(),
-		"interfaces": netinfo.ListLocalIPs(),
+		"status":           s.dav.Status(cfg),
+		"config":           cfg.ToPublic(),
+		"service":          s.serviceManager().Status(),
+		"update":           s.updaterManager().Status(),
+		"trash_count":      len(trashItems),
+		"share_link_count": len(links),
+		"blocked_ip_count": blockedCount,
+		"interfaces":       netinfo.ListLocalIPs(),
 		"platform": map[string]string{
 			"os":          runtime.GOOS,
 			"arch":        runtime.GOARCH,
@@ -173,24 +225,29 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 type configPatch struct {
-	SharedDir        *string `json:"shared_dir"`
-	Host             *string `json:"host"`
-	Port             *int    `json:"port"`
-	Prefix           *string `json:"prefix"`
-	AuthEnabled      *bool   `json:"auth_enabled"`
-	ReadOnly         *bool   `json:"read_only"`
-	ShowHidden       *bool   `json:"show_hidden"`
-	EnableWebBrowser *bool   `json:"enable_web_browser"`
-	EnableCORS       *bool   `json:"enable_cors"`
-	MaxUploadMB      *int64  `json:"max_upload_mb"`
-	AutoStart        *bool   `json:"auto_start"`
-	CheckUpdates     *bool   `json:"check_updates"`
-	AutoUpdate       *bool   `json:"auto_update"`
-	TLSEnabled       *bool   `json:"tls_enabled"`
-	TLSCertFile      *string `json:"tls_cert_file"`
-	TLSKeyFile       *string `json:"tls_key_file"`
-	UIMode           *string `json:"ui_mode"`
-	ApplyNow         bool    `json:"apply_now"`
+	SharedDir            *string              `json:"shared_dir"`
+	Shares               *[]config.ShareMount `json:"shares"`
+	Host                 *string              `json:"host"`
+	Port                 *int                 `json:"port"`
+	Prefix               *string              `json:"prefix"`
+	AuthEnabled          *bool                `json:"auth_enabled"`
+	ReadOnly             *bool                `json:"read_only"`
+	ShowHidden           *bool                `json:"show_hidden"`
+	TrashEnabled         *bool                `json:"trash_enabled"`
+	EnableWebBrowser     *bool                `json:"enable_web_browser"`
+	EnableCORS           *bool                `json:"enable_cors"`
+	MaxUploadMB          *int64               `json:"max_upload_mb"`
+	AutoStart            *bool                `json:"auto_start"`
+	CheckUpdates         *bool                `json:"check_updates"`
+	AutoUpdate           *bool                `json:"auto_update"`
+	RateLimitEnabled     *bool                `json:"rate_limit_enabled"`
+	RateLimitMaxAttempts *int                 `json:"rate_limit_max_attempts"`
+	RateLimitWindowMin   *int                 `json:"rate_limit_window_min"`
+	TLSEnabled           *bool                `json:"tls_enabled"`
+	TLSCertFile          *string              `json:"tls_cert_file"`
+	TLSKeyFile           *string              `json:"tls_key_file"`
+	UIMode               *string              `json:"ui_mode"`
+	ApplyNow             bool                 `json:"apply_now"`
 }
 
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
@@ -213,6 +270,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			if dir != "" {
 				next.SharedDir = filepath.Clean(dir)
 			}
+		}
+		if patch.Shares != nil {
+			next.Shares = append([]config.ShareMount(nil), (*patch.Shares)...)
 		}
 		if patch.Host != nil {
 			next.Host = strings.TrimSpace(*patch.Host)
@@ -237,6 +297,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if patch.ShowHidden != nil {
 			next.ShowHidden = *patch.ShowHidden
 		}
+		if patch.TrashEnabled != nil {
+			next.TrashEnabled = *patch.TrashEnabled
+		}
 		if patch.EnableWebBrowser != nil {
 			next.EnableWebBrowser = *patch.EnableWebBrowser
 		}
@@ -260,6 +323,15 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if patch.AutoUpdate != nil {
 			next.AutoUpdate = *patch.AutoUpdate
 		}
+		if patch.RateLimitEnabled != nil {
+			next.RateLimitEnabled = *patch.RateLimitEnabled
+		}
+		if patch.RateLimitMaxAttempts != nil {
+			next.RateLimitMaxAttempts = *patch.RateLimitMaxAttempts
+		}
+		if patch.RateLimitWindowMin != nil {
+			next.RateLimitWindowMin = *patch.RateLimitWindowMin
+		}
 		if patch.TLSEnabled != nil {
 			next.TLSEnabled = *patch.TLSEnabled
 		}
@@ -281,6 +353,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		s.cfg = next
 		snap := next.Clone()
+		if s.limiter != nil {
+			s.limiter.Configure(snap.RateLimitEnabled, snap.RateLimitMaxAttempts, time.Duration(snap.RateLimitWindowMin)*time.Minute)
+		}
 		s.mu.Unlock()
 
 		restarted := false
@@ -667,29 +742,55 @@ func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"path": target})
 }
 
+func (s *Server) controlMountSet(cfg *config.Config) (*filesvc.MountSet, error) {
+	// The local Control Panel owner can organize files even if remote WebDAV guests are read-only.
+	cp := cfg.Clone()
+	cp.ReadOnly = false
+	for i := range cp.Shares {
+		cp.Shares[i].ReadOnly = false
+	}
+	return filesvc.NewMountSet(cp, "/")
+}
+
 func (s *Server) handleFilesList(w http.ResponseWriter, r *http.Request) {
 	cfg := s.snapshotConfig()
-	if err := os.MkdirAll(cfg.SharedDir, 0o755); err != nil {
-		writeErr(w, http.StatusBadRequest, fmt.Sprintf("Cannot access shared folder: %v", err))
-		return
+	if len(cfg.Shares) == 0 {
+		if err := os.MkdirAll(cfg.SharedDir, 0o755); err != nil {
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("Cannot access shared folder: %v", err))
+			return
+		}
 	}
-	rel := r.URL.Query().Get("path")
-	entries, err := filesvc.List(cfg.SharedDir, rel, cfg.ShowHidden)
+	ms, err := s.controlMountSet(cfg)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	rel := r.URL.Query().Get("path")
+	entries, err := ms.List(rel, cfg.ShowHidden)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	_, _, isVRoot, _ := ms.Resolve(rel)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"path":       filesvc.CleanRel(rel),
-		"shared_dir": cfg.SharedDir,
-		"entries":    entries,
+		"path":            filesvc.CleanRel(rel),
+		"shared_dir":      cfg.SharedDir,
+		"is_multi":        ms.IsMulti(),
+		"is_virtual_root": isVRoot,
+		"trash_enabled":   cfg.TrashEnabled,
+		"entries":         entries,
 	})
 }
 
 func (s *Server) handleFilesDownload(w http.ResponseWriter, r *http.Request) {
 	cfg := s.snapshotConfig()
+	ms, err := s.controlMountSet(cfg)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	rel := r.URL.Query().Get("path")
-	full, info, err := filesvc.ResolveFile(cfg.SharedDir, rel, cfg.ShowHidden)
+	full, info, err := ms.ResolveFile(rel, cfg.ShowHidden)
 	if err != nil || info.IsDir() {
 		http.Error(w, "File not found", http.StatusNotFound)
 		return
@@ -700,13 +801,54 @@ func (s *Server) handleFilesDownload(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, full)
 }
 
+func (s *Server) handleFilesZIP(w http.ResponseWriter, r *http.Request) {
+	cfg := s.snapshotConfig()
+	ms, err := s.controlMountSet(cfg)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	var paths []string
+	if r.Method == http.MethodPost {
+		var req struct {
+			Paths []string `json:"paths"`
+		}
+		if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			paths = req.Paths
+		} else {
+			_ = r.ParseForm()
+			paths = r.Form["path"]
+		}
+	} else {
+		if p := r.URL.Query().Get("path"); p != "" {
+			paths = []string{p}
+		}
+	}
+	if len(paths) == 0 {
+		writeErr(w, http.StatusBadRequest, "No files or folders selected")
+		return
+	}
+	zipName := "easydav-files.zip"
+	if len(paths) == 1 {
+		base := path.Base(filesvc.CleanRel(paths[0]))
+		if base != "" && base != "/" && base != "." {
+			zipName = base + ".zip"
+		}
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", zipName))
+	_ = ms.StreamZIP(w, paths, cfg.ShowHidden)
+}
+
 func (s *Server) handleFilesUpload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeErr(w, http.StatusMethodNotAllowed, "POST required")
 		return
 	}
 	cfg := s.snapshotConfig()
-	if err := os.MkdirAll(cfg.SharedDir, 0o755); err != nil {
+	ms, err := s.controlMountSet(cfg)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -721,6 +863,7 @@ func (s *Server) handleFilesUpload(w http.ResponseWriter, r *http.Request) {
 		maxBytes = cfg.MaxUploadMB * 1024 * 1024
 	}
 	var uploaded []string
+	var pendingRelPath string
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -730,17 +873,28 @@ func (s *Server) handleFilesUpload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if part.FormName() == "rel_path" && part.FileName() == "" {
+			b, _ := io.ReadAll(io.LimitReader(part, 4096))
+			pendingRelPath = strings.TrimSpace(string(b))
+			_ = part.Close()
+			continue
+		}
 		if part.FileName() == "" {
 			_ = part.Close()
 			continue
 		}
-		_, err = filesvc.SaveUpload(cfg.SharedDir, dirRel, part.FileName(), part, maxBytes)
+		targetName := part.FileName()
+		if pendingRelPath != "" {
+			targetName = pendingRelPath
+			pendingRelPath = ""
+		}
+		_, err = ms.SaveUpload(dirRel, targetName, part, maxBytes)
 		_ = part.Close()
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		uploaded = append(uploaded, part.FileName())
+		uploaded = append(uploaded, targetName)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"uploaded": uploaded})
 }
@@ -751,6 +905,11 @@ func (s *Server) handleFilesMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.snapshotConfig()
+	ms, err := s.controlMountSet(cfg)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	var req struct {
 		Path string `json:"path"`
 		Name string `json:"name"`
@@ -759,7 +918,7 @@ func (s *Server) handleFilesMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
-	created, err := filesvc.CreateDir(cfg.SharedDir, req.Path, req.Name)
+	created, err := ms.CreateDir(req.Path, req.Name)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -773,6 +932,11 @@ func (s *Server) handleFilesRename(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.snapshotConfig()
+	ms, err := s.controlMountSet(cfg)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	var req struct {
 		Path    string `json:"path"`
 		NewName string `json:"new_name"`
@@ -781,7 +945,7 @@ func (s *Server) handleFilesRename(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
-	newRel, err := filesvc.Rename(cfg.SharedDir, req.Path, req.NewName)
+	newRel, err := ms.Rename(req.Path, req.NewName)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -795,18 +959,224 @@ func (s *Server) handleFilesDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := s.snapshotConfig()
+	ms, err := s.controlMountSet(cfg)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	var req struct {
-		Path string `json:"path"`
+		Path  string   `json:"path"`
+		Paths []string `json:"paths"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid JSON")
 		return
 	}
-	if err := filesvc.Delete(cfg.SharedDir, req.Path); err != nil {
+	targets := req.Paths
+	if len(targets) == 0 && req.Path != "" {
+		targets = []string{req.Path}
+	}
+	for _, t := range targets {
+		if err := ms.Delete(t, s.trashMgr, cfg.TrashEnabled, "control-panel"); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	items, _ := s.trashMgr.List()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"trashed":     cfg.TrashEnabled,
+		"trash_count": len(items),
+	})
+}
+
+func (s *Server) handleTrashList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	items, total := s.trashMgr.List()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":      items,
+		"total_size": total,
+	})
+}
+
+func (s *Server) handleTrashRestore(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
+		writeErr(w, http.StatusBadRequest, "Trash item ID required")
+		return
+	}
+	restoredPath, err := s.trashMgr.Restore(req.ID)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	items, total := s.trashMgr.List()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"restored_path": restoredPath,
+		"items":         items,
+		"total_size":    total,
+	})
+}
+
+func (s *Server) handleTrashDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		writeErr(w, http.StatusMethodNotAllowed, "POST or DELETE required")
+		return
+	}
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
+		writeErr(w, http.StatusBadRequest, "Trash item ID required")
+		return
+	}
+	if err := s.trashMgr.DeletePermanent(req.ID); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	items, total := s.trashMgr.List()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":      items,
+		"total_size": total,
+	})
+}
+
+func (s *Server) handleTrashEmpty(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	if err := s.trashMgr.Empty(); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":      []trash.Item{},
+		"total_size": 0,
+	})
+}
+
+func (s *Server) handleShares(w http.ResponseWriter, r *http.Request) {
+	cfg := s.snapshotConfig()
+	baseURL := strings.TrimRight(davserver.BuildURLs(cfg).PrimaryBrowser, "/")
+
+	switch r.Method {
+	case http.MethodGet:
+		links := s.linkStore.List()
+		type view struct {
+			sharelinks.PublicLink
+			URL string `json:"url"`
+		}
+		out := make([]view, len(links))
+		for i, l := range links {
+			out[i] = view{PublicLink: l, URL: baseURL + "/s/" + l.Token}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"links": out})
+
+	case http.MethodPost:
+		var req struct {
+			Path          string `json:"path"`
+			Label         string `json:"label"`
+			Password      string `json:"password"`
+			ExpiresInHour int    `json:"expires_in_hours"`
+			MaxDownloads  int    `json:"max_downloads"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "Invalid JSON")
+			return
+		}
+		ms, err := s.controlMountSet(cfg)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		_, info, err := ms.ResolveFile(req.Path, cfg.ShowHidden)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "Target file or folder not found")
+			return
+		}
+		created, err := s.linkStore.Create(sharelinks.CreateOptions{
+			Path:          filesvc.CleanRel(req.Path),
+			Label:         req.Label,
+			IsDir:         info.IsDir(),
+			Password:      req.Password,
+			ExpiresInHour: req.ExpiresInHour,
+			MaxDownloads:  req.MaxDownloads,
+		})
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"link": created,
+			"url":  baseURL + "/s/" + created.Token,
+		})
+
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "GET or POST required")
+	}
+}
+
+func (s *Server) handleShareByToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodDelete {
+		writeErr(w, http.StatusMethodNotAllowed, "DELETE required")
+		return
+	}
+	token := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, "/api/shares/"))
+	if token == "" {
+		writeErr(w, http.StatusBadRequest, "Token required")
+		return
+	}
+	if err := s.linkStore.Delete(token); err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRateLimitStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	cfg := s.snapshotConfig()
+	blocked := []ratelimit.BlockedIP{}
+	if s.limiter != nil {
+		blocked = s.limiter.Blocked()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":      cfg.RateLimitEnabled,
+		"max_attempts": cfg.RateLimitMaxAttempts,
+		"window_min":   cfg.RateLimitWindowMin,
+		"blocked":      blocked,
+	})
+}
+
+func (s *Server) handleRateLimitClear(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "POST required")
+		return
+	}
+	var req struct {
+		IP string `json:"ip"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if s.limiter != nil {
+		s.limiter.Unblock(strings.TrimSpace(req.IP))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"blocked": s.limiter.Blocked(),
+	})
 }
 
 func (s *Server) handleTLSGenerate(w http.ResponseWriter, r *http.Request) {
@@ -922,6 +1292,9 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	if incoming.SharedDir != "" {
 		next.SharedDir = incoming.SharedDir
 	}
+	if incoming.Shares != nil {
+		next.Shares = append([]config.ShareMount(nil), incoming.Shares...)
+	}
 	if incoming.Host != "" {
 		next.Host = incoming.Host
 	}
@@ -934,12 +1307,16 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	next.AuthEnabled = incoming.AuthEnabled
 	next.ReadOnly = incoming.ReadOnly
 	next.ShowHidden = incoming.ShowHidden
+	next.TrashEnabled = incoming.TrashEnabled
 	next.EnableWebBrowser = incoming.EnableWebBrowser
 	next.EnableCORS = incoming.EnableCORS
 	next.MaxUploadMB = incoming.MaxUploadMB
 	next.AutoStart = incoming.AutoStart
 	next.CheckUpdates = incoming.CheckUpdates
 	next.AutoUpdate = incoming.AutoUpdate
+	next.RateLimitEnabled = incoming.RateLimitEnabled
+	next.RateLimitMaxAttempts = incoming.RateLimitMaxAttempts
+	next.RateLimitWindowMin = incoming.RateLimitWindowMin
 	next.TLSEnabled = incoming.TLSEnabled
 	next.TLSCertFile = incoming.TLSCertFile
 	next.TLSKeyFile = incoming.TLSKeyFile

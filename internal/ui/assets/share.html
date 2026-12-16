@@ -37,40 +37,58 @@
       <div class="fb-toolbar">
         <div class="breadcrumbs" id="shareBreadcrumbs"></div>
         <div class="input-row" style="flex-wrap: wrap;">
-          <input type="search" class="input" id="shareSearch" placeholder="Search in folder…" style="width: 190px; padding: 7px 10px;">
+          <input type="search" class="input" id="shareSearch" placeholder="Search in folder…" style="width: 175px; padding: 7px 10px;">
+          <div class="mode-switch" role="group" aria-label="View mode">
+            <button type="button" class="mode-btn active" id="btnShareViewList" title="List view">List</button>
+            <button type="button" class="mode-btn" id="btnShareViewGrid" title="Photo & file grid view">Grid</button>
+          </div>
           <button type="button" class="btn btn-sm write-only" id="btnShareNewFolder">+ New Folder</button>
           <button type="button" class="btn btn-sm btn-primary write-only" id="btnShareUpload">Upload Files</button>
+          <button type="button" class="btn btn-sm write-only" id="btnShareUploadFolder">Upload Folder</button>
           <button type="button" class="btn btn-sm" id="btnShareRefresh">Refresh</button>
           <input type="file" id="shareFileInput" multiple class="hidden">
+          <input type="file" id="shareFolderInput" webkitdirectory directory multiple class="hidden">
         </div>
       </div>
 
       <div class="dropzone write-only" id="shareDropzone">
-        <strong>Drag &amp; drop files here</strong> to upload, or click to select files.
+        <strong>Drag &amp; drop files or entire folders here</strong> to upload, or click to select files.
         <div class="progress-bar-wrap hidden" id="shareProgressWrap">
           <div class="progress-bar" id="shareProgressBar"></div>
         </div>
       </div>
 
-      <div class="table-wrap">
+      <div class="bulk-bar hidden" id="shareBulkBar">
+        <strong id="shareBulkCount">0 selected</strong>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button type="button" class="btn btn-sm btn-primary" id="btnShareBulkZip">Download ZIP</button>
+          <button type="button" class="btn btn-sm btn-danger write-only" id="btnShareBulkDelete">Delete Selected</button>
+          <button type="button" class="btn btn-sm" id="btnShareBulkClear">Clear</button>
+        </div>
+      </div>
+
+      <div class="table-wrap" id="shareListWrap">
         <table>
           <thead>
             <tr>
+              <th class="checkbox-cell"><input type="checkbox" id="shareSelectAll" aria-label="Select all"></th>
               <th>Name</th>
               <th style="width: 110px;">Size</th>
-              <th style="width: 170px;">Modified</th>
-              <th style="width: 220px; text-align: right;">Actions</th>
+              <th style="width: 165px;">Modified</th>
+              <th style="width: 240px; text-align: right;">Actions</th>
             </tr>
           </thead>
           <tbody id="shareTableBody">
-            <tr><td colspan="4" class="empty-state">Loading files…</td></tr>
+            <tr><td colspan="5" class="empty-state">Loading files…</td></tr>
           </tbody>
         </table>
       </div>
+
+      <div class="file-grid hidden" id="shareGridWrap"></div>
     </div>
   </main>
 
-  <!-- Preview Modal -->
+  <!-- Preview Lightbox Modal -->
   <div class="modal-backdrop hidden" id="modalPreview">
     <div class="modal modal-lg">
       <div class="modal-header">
@@ -81,6 +99,11 @@
         </div>
       </div>
       <div class="modal-body">
+        <div class="preview-nav hidden" id="previewNav">
+          <button type="button" class="btn btn-sm" id="btnPreviewPrev">← Previous</button>
+          <span class="small muted" id="previewCounter"></span>
+          <button type="button" class="btn btn-sm" id="btnPreviewNext">Next →</button>
+        </div>
         <div class="preview-box" id="previewBox"></div>
       </div>
     </div>

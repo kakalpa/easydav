@@ -5,7 +5,14 @@
     path: "/",
     entries: [],
     readOnly: true,
+    dirReadOnly: true,
+    isVirtualRoot: false,
+    trashEnabled: true,
     user: "guest",
+    viewMode: localStorage.getItem("easydav-share-view") || "list",
+    selected: new Set(),
+    galleryItems: [],
+    galleryIdx: -1,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -91,9 +98,53 @@
     $("themeIcon").textContent = theme === "dark" ? "☀️" : "🌙";
   }
 
+  function setViewMode(mode) {
+    state.viewMode = mode === "grid" ? "grid" : "list";
+    localStorage.setItem("easydav-share-view", state.viewMode);
+    $("btnShareViewList").classList.toggle("active", state.viewMode === "list");
+    $("btnShareViewGrid").classList.toggle("active", state.viewMode === "grid");
+    $("shareListWrap").classList.toggle("hidden", state.viewMode !== "list");
+    $("shareGridWrap").classList.toggle("hidden", state.viewMode !== "grid");
+    renderEntries();
+  }
+
+  function updateWriteControls() {
+    const ro = state.readOnly || state.dirReadOnly || state.isVirtualRoot;
+    document.querySelectorAll(".write-only").forEach((el) => {
+      el.classList.toggle("hidden", ro);
+    });
+  }
+
+  function updateBulkBar() {
+    const count = state.selected.size;
+    $("shareBulkBar").classList.toggle("hidden", count === 0);
+    $("shareBulkCount").textContent = `${count} item${count === 1 ? "" : "s"} selected`;
+    const canDelete = !(state.readOnly || state.dirReadOnly || state.isVirtualRoot);
+    $("btnShareBulkDelete").classList.toggle("hidden", !canDelete);
+  }
+
+  function triggerZipDownload(paths) {
+    if (!paths || paths.length === 0) return;
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = "/_ui/api/zip";
+    form.style.display = "none";
+    for (const p of paths) {
+      const inp = document.createElement("input");
+      inp.type = "hidden";
+      inp.name = "path";
+      inp.value = p;
+      form.appendChild(inp);
+    }
+    document.body.appendChild(form);
+    form.submit();
+    setTimeout(() => form.remove(), 1000);
+  }
+
   async function loadInfo() {
     const info = await api("/_ui/api/info");
     state.readOnly = !!info.read_only;
+    state.trashEnabled = !!info.trash_enabled;
     state.user = info.user || "guest";
     $("shareSubtitle").textContent = info.auth_enabled
       ? `Signed in as ${state.user}`
@@ -101,9 +152,7 @@
     const badge = $("shareRoleBadge");
     badge.textContent = state.readOnly ? "Read-Only" : "Read & Write";
     badge.className = "badge " + (state.readOnly ? "badge-warn" : "badge-ok");
-    document.querySelectorAll(".write-only").forEach((el) => {
-      el.classList.toggle("hidden", state.readOnly);
-    });
+    updateWriteControls();
   }
 
   async function loadDir(relPath) {
@@ -111,10 +160,16 @@
       const data = await api(`/_ui/api/list?path=${encodeURIComponent(relPath || "/")}`);
       state.path = data.path || "/";
       state.entries = data.entries || [];
+      state.dirReadOnly = !!data.read_only;
+      state.isVirtualRoot = !!data.is_virtual_root;
+      state.selected.clear();
+      $("shareSelectAll").checked = false;
+      updateWriteControls();
+      updateBulkBar();
       renderBreadcrumbs();
-      renderTable();
+      renderEntries();
     } catch (err) {
-      $("shareTableBody").innerHTML = `<tr><td colspan="4" class="empty-state">${esc(err.message)}</td></tr>`;
+      $("shareTableBody").innerHTML = `<tr><td colspan="5" class="empty-state">${esc(err.message)}</td></tr>`;
     }
   }
 
@@ -133,12 +188,57 @@
     });
   }
 
-  function renderTable() {
+  function filteredEntries() {
     const q = ($("shareSearch").value || "").trim().toLowerCase();
-    const list = state.entries.filter((e) => !q || e.name.toLowerCase().includes(q));
+    return state.entries.filter((e) => !q || e.name.toLowerCase().includes(q));
+  }
+
+  function renderEntries() {
+    const list = filteredEntries();
+    const canWrite = !(state.readOnly || state.dirReadOnly || state.isVirtualRoot);
+
+    if (state.viewMode === "grid") {
+      const wrap = $("shareGridWrap");
+      if (list.length === 0) {
+        wrap.innerHTML = `<div class="empty-state" style="grid-column: 1 / -1;">This folder is empty.</div>`;
+        return;
+      }
+      wrap.innerHTML = list
+        .map((e) => {
+          const checked = state.selected.has(e.path);
+          const thumb =
+            e.preview_kind === "image"
+              ? `<img src="/_ui/api/download?path=${encodeURIComponent(e.path)}" alt="${esc(e.name)}" loading="lazy">`
+              : `<span>${fileIcon(e)}</span>`;
+          return `
+          <div class="grid-card ${checked ? "selected" : ""}">
+            <input type="checkbox" class="grid-check" data-select="${esc(e.path)}" ${checked ? "checked" : ""}>
+            <div class="grid-thumb" data-open="${esc(e.path)}" data-dir="${e.is_dir ? "1" : "0"}">${thumb}</div>
+            <div class="grid-meta">
+              <div class="grid-name" data-open="${esc(e.path)}" data-dir="${e.is_dir ? "1" : "0"}" title="${esc(e.name)}">${esc(e.name)}</div>
+              <div class="grid-sub">
+                <span>${e.is_dir ? "Folder" : formatBytes(e.size)}</span>
+                <span>${formatDate(e.mod_time)}</span>
+              </div>
+              <div class="grid-actions">
+                ${
+                  e.is_dir
+                    ? `<a class="btn btn-sm" href="/_ui/api/zip?path=${encodeURIComponent(e.path)}">ZIP</a>`
+                    : `<a class="btn btn-sm" href="/_ui/api/download?path=${encodeURIComponent(e.path)}&dl=1" download>Download</a>`
+                }
+                ${canWrite ? `<button type="button" class="btn btn-sm btn-danger" data-delete="${esc(e.path)}" data-name="${esc(e.name)}">Delete</button>` : ""}
+              </div>
+            </div>
+          </div>`;
+        })
+        .join("");
+      bindEntryActions(wrap);
+      return;
+    }
+
     const tbody = $("shareTableBody");
     if (list.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="4" class="empty-state">${q ? "No matching files." : "This folder is empty."}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">This folder is empty.</td></tr>`;
       return;
     }
 
@@ -146,6 +246,7 @@
       .map(
         (e) => `
       <tr>
+        <td class="checkbox-cell"><input type="checkbox" data-select="${esc(e.path)}" ${state.selected.has(e.path) ? "checked" : ""}></td>
         <td>
           <button type="button" class="file-link" data-open="${esc(e.path)}" data-dir="${e.is_dir ? "1" : "0"}">
             <span>${fileIcon(e)}</span>
@@ -156,16 +257,32 @@
         <td class="muted small">${formatDate(e.mod_time)}</td>
         <td style="text-align:right;">
           <div class="row-actions">
-            ${!e.is_dir ? `<a class="btn btn-sm" href="/_ui/api/download?path=${encodeURIComponent(e.path)}&dl=1" download>Download</a>` : ""}
-            ${!state.readOnly ? `<button type="button" class="btn btn-sm" data-rename="${esc(e.path)}" data-name="${esc(e.name)}">Rename</button>` : ""}
-            ${!state.readOnly ? `<button type="button" class="btn btn-sm btn-danger" data-delete="${esc(e.path)}" data-name="${esc(e.name)}">Delete</button>` : ""}
+            ${
+              e.is_dir
+                ? `<a class="btn btn-sm" href="/_ui/api/zip?path=${encodeURIComponent(e.path)}">ZIP</a>`
+                : `<a class="btn btn-sm" href="/_ui/api/download?path=${encodeURIComponent(e.path)}&dl=1" download>Download</a>`
+            }
+            ${canWrite ? `<button type="button" class="btn btn-sm" data-rename="${esc(e.path)}" data-name="${esc(e.name)}">Rename</button>` : ""}
+            ${canWrite ? `<button type="button" class="btn btn-sm btn-danger" data-delete="${esc(e.path)}" data-name="${esc(e.name)}">Delete</button>` : ""}
           </div>
         </td>
       </tr>`
       )
       .join("");
+    bindEntryActions(tbody);
+  }
 
-    tbody.querySelectorAll("[data-open]").forEach((btn) => {
+  function bindEntryActions(root) {
+    root.querySelectorAll("[data-select]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        if (cb.checked) state.selected.add(cb.dataset.select);
+        else state.selected.delete(cb.dataset.select);
+        if (cb.closest(".grid-card")) cb.closest(".grid-card").classList.toggle("selected", cb.checked);
+        updateBulkBar();
+      });
+    });
+
+    root.querySelectorAll("[data-open]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const p = btn.dataset.open;
         if (btn.dataset.dir === "1") {
@@ -177,7 +294,7 @@
       });
     });
 
-    tbody.querySelectorAll("[data-rename]").forEach((btn) => {
+    root.querySelectorAll("[data-rename]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const nextName = prompt("Rename to:", btn.dataset.name);
         if (!nextName || nextName.trim() === btn.dataset.name) return;
@@ -195,16 +312,17 @@
       });
     });
 
-    tbody.querySelectorAll("[data-delete]").forEach((btn) => {
+    root.querySelectorAll("[data-delete]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (!confirm(`Delete "${btn.dataset.name}"?`)) return;
+        const verb = state.trashEnabled ? "Move to Trash" : "Permanently delete";
+        if (!confirm(`${verb}: "${btn.dataset.name}"?`)) return;
         try {
           await api("/_ui/api/delete", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ path: btn.dataset.delete }),
           });
-          toast(`Deleted "${btn.dataset.name}"`, "success");
+          toast(state.trashEnabled ? `Moved "${btn.dataset.name}" to Trash` : `Deleted "${btn.dataset.name}"`, "success");
           loadDir(state.path);
         } catch (err) {
           toast(err.message, "error");
@@ -213,10 +331,16 @@
     });
   }
 
-  function uploadFiles(files) {
-    if (!files || files.length === 0 || state.readOnly) return;
+  // Upload files or nested folders ({ file, relPath })
+  function uploadItems(items) {
+    if (!items || items.length === 0 || state.readOnly || state.dirReadOnly || state.isVirtualRoot) return;
     const fd = new FormData();
-    for (const f of files) fd.append("file", f, f.name);
+    for (const item of items) {
+      if (item.relPath) {
+        fd.append("rel_path", item.relPath);
+      }
+      fd.append("file", item.file, item.file.name);
+    }
 
     const wrap = $("shareProgressWrap");
     const bar = $("shareProgressBar");
@@ -231,7 +355,7 @@
     xhr.onload = () => {
       wrap.classList.add("hidden");
       if (xhr.status >= 200 && xhr.status < 300) {
-        toast(`Uploaded ${files.length} file${files.length > 1 ? "s" : ""}`, "success");
+        toast(`Uploaded ${items.length} file${items.length > 1 ? "s" : ""}`, "success");
         loadDir(state.path);
       } else {
         let msg = "Upload failed";
@@ -248,13 +372,79 @@
     xhr.send(fd);
   }
 
+  async function collectDroppedItems(dataTransfer) {
+    const items = [];
+    if (!dataTransfer) return items;
+    if (dataTransfer.items && dataTransfer.items.length > 0 && typeof dataTransfer.items[0].webkitGetAsEntry === "function") {
+      const readEntry = (entry, prefix) =>
+        new Promise((resolve) => {
+          if (!entry) return resolve();
+          if (entry.isFile) {
+            entry.file(
+              (f) => {
+                items.push({ file: f, relPath: prefix ? `${prefix}/${f.name}` : f.name });
+                resolve();
+              },
+              () => resolve()
+            );
+          } else if (entry.isDirectory) {
+            const reader = entry.createReader();
+            const dirPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+            const readBatch = () => {
+              reader.readEntries(
+                async (entries) => {
+                  if (!entries || entries.length === 0) return resolve();
+                  for (const child of entries) await readEntry(child, dirPrefix);
+                  readBatch();
+                },
+                () => resolve()
+              );
+            };
+            readBatch();
+          } else {
+            resolve();
+          }
+        });
+      const entries = [];
+      for (const it of dataTransfer.items) {
+        if (it.kind === "file") entries.push(it.webkitGetAsEntry());
+      }
+      for (const e of entries) await readEntry(e, "");
+      return items;
+    }
+    for (const f of dataTransfer.files || []) {
+      items.push({ file: f, relPath: f.webkitRelativePath || f.name });
+    }
+    return items;
+  }
+
   async function openPreview(entry) {
+    state.galleryItems = filteredEntries().filter((e) => !e.is_dir);
+    state.galleryIdx = state.galleryItems.findIndex((e) => e.path === entry.path);
+    renderPreviewAt(state.galleryIdx);
+    $("modalPreview").classList.remove("hidden");
+  }
+
+  async function renderPreviewAt(idx) {
+    if (idx < 0 || idx >= state.galleryItems.length) return;
+    state.galleryIdx = idx;
+    const entry = state.galleryItems[idx];
+
+    const nav = $("previewNav");
+    if (state.galleryItems.length > 1) {
+      nav.classList.remove("hidden");
+      $("previewCounter").textContent = `${idx + 1} / ${state.galleryItems.length}`;
+      $("btnPreviewPrev").disabled = idx === 0;
+      $("btnPreviewNext").disabled = idx === state.galleryItems.length - 1;
+    } else {
+      nav.classList.add("hidden");
+    }
+
     const rawUrl = `/_ui/api/download?path=${encodeURIComponent(entry.path)}`;
     $("previewTitle").textContent = entry.name;
     $("previewDownloadBtn").href = `${rawUrl}&dl=1`;
     const box = $("previewBox");
     box.innerHTML = `<div class="muted" style="padding:24px;">Loading preview…</div>`;
-    $("modalPreview").classList.remove("hidden");
 
     if (entry.preview_kind === "image") {
       box.innerHTML = `<img src="${esc(rawUrl)}" alt="${esc(entry.name)}">`;
@@ -285,13 +475,22 @@
       const cur = document.documentElement.getAttribute("data-theme");
       applyTheme(cur === "dark" ? "light" : "dark");
     });
-    $("shareSearch").addEventListener("input", renderTable);
+    $("btnShareViewList").addEventListener("click", () => setViewMode("list"));
+    $("btnShareViewGrid").addEventListener("click", () => setViewMode("grid"));
+    $("shareSearch").addEventListener("input", renderEntries);
     $("btnShareRefresh").addEventListener("click", () => loadDir(state.path));
     $("btnShareUpload").addEventListener("click", () => $("shareFileInput").click());
+    $("btnShareUploadFolder").addEventListener("click", () => $("shareFolderInput").click());
+
     $("shareFileInput").addEventListener("change", (e) => {
-      uploadFiles(e.target.files);
+      uploadItems(Array.from(e.target.files || []).map((f) => ({ file: f, relPath: f.name })));
       e.target.value = "";
     });
+    $("shareFolderInput").addEventListener("change", (e) => {
+      uploadItems(Array.from(e.target.files || []).map((f) => ({ file: f, relPath: f.webkitRelativePath || f.name })));
+      e.target.value = "";
+    });
+
     $("btnShareNewFolder").addEventListener("click", async () => {
       const name = prompt("New folder name:");
       if (!name || !name.trim()) return;
@@ -308,6 +507,39 @@
       }
     });
 
+    $("shareSelectAll").addEventListener("change", (e) => {
+      state.selected.clear();
+      if (e.target.checked) {
+        for (const item of filteredEntries()) state.selected.add(item.path);
+      }
+      renderEntries();
+      updateBulkBar();
+    });
+    $("btnShareBulkZip").addEventListener("click", () => triggerZipDownload(Array.from(state.selected)));
+    $("btnShareBulkClear").addEventListener("click", () => {
+      state.selected.clear();
+      $("shareSelectAll").checked = false;
+      renderEntries();
+      updateBulkBar();
+    });
+    $("btnShareBulkDelete").addEventListener("click", async () => {
+      const paths = Array.from(state.selected);
+      if (paths.length === 0) return;
+      const verb = state.trashEnabled ? "Move" : "Permanently delete";
+      if (!confirm(`${verb} ${paths.length} selected item(s)?`)) return;
+      try {
+        await api("/_ui/api/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paths }),
+        });
+        toast(state.trashEnabled ? `Moved ${paths.length} item(s) to Trash` : `Deleted ${paths.length} item(s)`, "success");
+        loadDir(state.path);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
     const dz = $("shareDropzone");
     dz.addEventListener("click", () => $("shareFileInput").click());
     dz.addEventListener("dragover", (e) => {
@@ -315,24 +547,31 @@
       dz.classList.add("dragover");
     });
     dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
-    dz.addEventListener("drop", (e) => {
+    dz.addEventListener("drop", async (e) => {
       e.preventDefault();
       dz.classList.remove("dragover");
-      if (e.dataTransfer && e.dataTransfer.files) uploadFiles(e.dataTransfer.files);
+      const items = await collectDroppedItems(e.dataTransfer);
+      uploadItems(items);
     });
 
+    $("btnPreviewPrev").addEventListener("click", () => renderPreviewAt(state.galleryIdx - 1));
+    $("btnPreviewNext").addEventListener("click", () => renderPreviewAt(state.galleryIdx + 1));
     $("btnClosePreview").addEventListener("click", () => $("modalPreview").classList.add("hidden"));
     $("modalPreview").addEventListener("click", (e) => {
       if (e.target === $("modalPreview")) $("modalPreview").classList.add("hidden");
     });
     document.addEventListener("keydown", (e) => {
+      if ($("modalPreview").classList.contains("hidden")) return;
       if (e.key === "Escape") $("modalPreview").classList.add("hidden");
+      if (e.key === "ArrowLeft") renderPreviewAt(state.galleryIdx - 1);
+      if (e.key === "ArrowRight") renderPreviewAt(state.galleryIdx + 1);
     });
   }
 
   async function init() {
     initTheme();
     wireEvents();
+    setViewMode(state.viewMode);
     try {
       await loadInfo();
       await loadDir("/");

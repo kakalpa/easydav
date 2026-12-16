@@ -122,21 +122,28 @@
       <div class="grid-main">
         <!-- Left column: Guided setup -->
         <div>
-          <!-- Step 1: Folder -->
+          <!-- Step 1: Folder(s) to Share -->
           <div class="card">
             <div class="card-header">
               <div>
-                <h2 class="card-title"><span class="step-num">1</span> Folder to Share</h2>
-                <p class="card-desc">Only files inside this folder will be accessible to connected devices.</p>
+                <h2 class="card-title"><span class="step-num">1</span> Folder(s) to Share</h2>
+                <p class="card-desc">Share one folder or mount multiple virtual folders (e.g. Photos, Documents) at once.</p>
               </div>
+              <button type="button" class="btn btn-sm" id="btnAddShareMount">+ Add Folder</button>
             </div>
-            <div class="field">
+
+            <div class="field" id="singleFolderBox">
               <div class="input-row">
                 <input type="text" class="input input-mono" id="inputSharedDir" placeholder="/path/to/folder" aria-label="Shared folder path">
                 <button type="button" class="btn" id="btnBrowseFolder">Browse…</button>
                 <button type="button" class="btn btn-primary" id="btnSaveFolder">Save</button>
               </div>
-              <div class="field-hint">Tip: If the folder doesn't exist yet, EasyDAV will create it automatically when you start sharing.</div>
+              <div class="field-hint">Tip: Click <strong>+ Add Folder</strong> anytime to share multiple folders at once under custom names.</div>
+            </div>
+
+            <div id="multiSharesBox" class="hidden">
+              <div id="shareMountsList"></div>
+              <div class="field-hint">Connected devices will see each folder above as a top-level folder. Remove all extra mounts to return to single-folder mode.</div>
             </div>
           </div>
 
@@ -325,39 +332,121 @@
       </div>
     </section>
 
-    <!-- TAB 2: BUILT-IN FILE MANAGER -->
+    <!-- TAB 2: BUILT-IN FILE MANAGER, SHARE LINKS & TRASH -->
     <section class="tab-panel hidden" id="tab-files">
-      <div class="card">
+      <div class="pill-tabs" style="margin-bottom: 14px;">
+        <button type="button" class="pill-tab active" data-subtab="browser">Files</button>
+        <button type="button" class="pill-tab" data-subtab="links">Share Links <span id="linksCountPill">(0)</span></button>
+        <button type="button" class="pill-tab" data-subtab="trash">Recycle Bin <span id="trashCountPill">(0)</span></button>
+      </div>
+
+      <!-- Sub-view A: Files Browser & Photo Gallery -->
+      <div class="card" id="filesView-browser">
         <div class="fb-toolbar">
           <div class="breadcrumbs" id="fbBreadcrumbs"></div>
           <div class="input-row" style="flex-wrap: wrap;">
-            <input type="search" class="input" id="fbSearch" placeholder="Filter files…" style="width: 190px; padding: 7px 10px;">
+            <input type="search" class="input" id="fbSearch" placeholder="Filter files…" style="width: 170px; padding: 7px 10px;">
+            <div class="mode-switch" role="group" aria-label="View mode">
+              <button type="button" class="mode-btn active" id="btnFbViewList" title="List view">List</button>
+              <button type="button" class="mode-btn" id="btnFbViewGrid" title="Photo & file grid view">Grid</button>
+            </div>
             <button type="button" class="btn btn-sm" id="btnFbNewFolder">+ New Folder</button>
             <button type="button" class="btn btn-sm btn-primary" id="btnFbUpload">Upload Files</button>
+            <button type="button" class="btn btn-sm" id="btnFbUploadFolder">Upload Folder</button>
             <button type="button" class="btn btn-sm" id="btnFbRefresh" title="Refresh folder">Refresh</button>
             <input type="file" id="fbFileInput" multiple class="hidden">
+            <input type="file" id="fbFolderInput" webkitdirectory directory multiple class="hidden">
           </div>
         </div>
 
         <div class="dropzone" id="fbDropzone">
-          <strong>Drag &amp; drop files here</strong> to add them to your shared folder, or click to choose files.
+          <strong>Drag &amp; drop files or entire folders here</strong> to add them to your shared folder, or click to choose files.
           <div class="progress-bar-wrap hidden" id="fbProgressWrap">
             <div class="progress-bar" id="fbProgressBar"></div>
           </div>
         </div>
 
+        <div class="bulk-bar hidden" id="fbBulkBar">
+          <strong id="fbBulkCount">0 selected</strong>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" class="btn btn-sm btn-primary" id="btnFbBulkZip">Download ZIP</button>
+            <button type="button" class="btn btn-sm btn-danger" id="btnFbBulkDelete">Delete Selected</button>
+            <button type="button" class="btn btn-sm" id="btnFbBulkClear">Clear</button>
+          </div>
+        </div>
+
+        <div class="table-wrap" id="fbListWrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="checkbox-cell"><input type="checkbox" id="fbSelectAll" aria-label="Select all"></th>
+                <th>Name</th>
+                <th style="width: 105px;">Size</th>
+                <th style="width: 155px;">Modified</th>
+                <th style="width: 290px; text-align: right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="fbTableBody">
+              <tr><td colspan="5" class="empty-state">Loading files…</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="file-grid hidden" id="fbGridWrap"></div>
+      </div>
+
+      <!-- Sub-view B: Temporary Share Links -->
+      <div class="card hidden" id="filesView-links">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Temporary Share Links</h2>
+            <p class="card-desc">Share a single file or folder with guests via a direct link — with optional expiry, download limit, or password.</p>
+          </div>
+          <button type="button" class="btn btn-sm" id="btnRefreshLinks">Refresh</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Item</th>
+                <th>Expires</th>
+                <th>Downloads</th>
+                <th>Protection</th>
+                <th style="text-align: right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="linksTableBody">
+              <tr><td colspan="5" class="empty-state">No temporary share links yet. Click <strong>Share</strong> on any file or folder in the Files tab to create one.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Sub-view C: Safe Recycle Bin (Trash) -->
+      <div class="card hidden" id="filesView-trash">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Recycle Bin (Safe Delete)</h2>
+            <p class="card-desc" id="trashSummaryText">Deleted files from WebDAV and the Web Browser are held safely here until you restore or permanently delete them.</p>
+          </div>
+          <div style="display: flex; gap: 8px;">
+            <button type="button" class="btn btn-sm" id="btnRefreshTrash">Refresh</button>
+            <button type="button" class="btn btn-sm btn-danger" id="btnEmptyTrash">Empty Trash</button>
+          </div>
+        </div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>Name</th>
-                <th style="width: 110px;">Size</th>
-                <th style="width: 170px;">Modified</th>
-                <th style="width: 220px; text-align: right;">Actions</th>
+                <th>Original Location</th>
+                <th style="width: 100px;">Size</th>
+                <th style="width: 150px;">Deleted</th>
+                <th style="width: 210px; text-align: right;">Actions</th>
               </tr>
             </thead>
-            <tbody id="fbTableBody">
-              <tr><td colspan="4" class="empty-state">Loading files…</td></tr>
+            <tbody id="trashTableBody">
+              <tr><td colspan="5" class="empty-state">Recycle Bin is empty.</td></tr>
             </tbody>
           </table>
         </div>
@@ -447,6 +536,17 @@
 
           <div class="toggle-row">
             <div>
+              <div class="toggle-label">Safe Delete (Recycle Bin)</div>
+              <div class="toggle-sub">Move deleted files to the Recycle Bin instead of permanently deleting them immediately.</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="chkAdvTrash" checked>
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div>
               <div class="toggle-label">Auto-Start Server on Launch</div>
               <div class="toggle-sub">Automatically start sharing whenever you open EasyDAV.</div>
             </div>
@@ -496,6 +596,40 @@
               <button type="button" class="btn btn-primary" id="btnSaveTLS">Save TLS Settings</button>
             </div>
             <div class="field-hint">One-click self-signed certificates automatically include <code>localhost</code> and your current LAN IP addresses.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Brute-Force Protection <span class="badge badge-neutral" id="advRateBadge">Active</span></h2>
+                <p class="card-desc">Automatically block IPs after repeated failed login or share password attempts.</p>
+              </div>
+              <button type="button" class="btn btn-sm" id="btnClearBlockedIPs">Unblock All</button>
+            </div>
+            <div class="toggle-row" style="padding-top: 0;">
+              <div>
+                <div class="toggle-label">Enable Auth Rate Limiting</div>
+                <div class="toggle-sub">Temporarily returns HTTP 429 after too many failed password attempts.</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="chkAdvRateLimit" checked>
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="grid-2" style="margin-top: 12px;">
+              <div class="field">
+                <label class="field-label" for="advRateMax">Max Failed Attempts</label>
+                <input type="number" class="input input-mono" id="advRateMax" min="1" max="100" value="10">
+              </div>
+              <div class="field">
+                <label class="field-label" for="advRateWindow">Lockout Window (min)</label>
+                <input type="number" class="input input-mono" id="advRateWindow" min="1" max="1440" value="5">
+              </div>
+            </div>
+            <div style="display: flex; justify-content: flex-end; margin-top: 8px;">
+              <button type="button" class="btn btn-sm btn-primary" id="btnSaveRateLimit">Save Rate Limit</button>
+            </div>
+            <div id="blockedIPsBox" class="field-hint" style="margin-top: 10px;">No blocked IPs right now.</div>
           </div>
 
           <div class="card">
@@ -688,6 +822,102 @@
     </div>
   </div>
 
+  <!-- MODAL: Add Shared Folder Mount -->
+  <div class="modal-backdrop hidden" id="modalShareMount">
+    <div class="modal" style="max-width: 500px;">
+      <div class="modal-header">
+        <h3 class="modal-title">Add Shared Folder</h3>
+        <button type="button" class="btn btn-sm btn-ghost" data-close="modalShareMount">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field">
+          <label class="field-label" for="mountModalName">Folder Display Name</label>
+          <input type="text" class="input" id="mountModalName" placeholder="e.g. Photos or Work">
+          <div class="field-hint">This is the top-level folder name connected devices will see.</div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="mountModalPath">Local Folder Path</label>
+          <div class="input-row">
+            <input type="text" class="input input-mono" id="mountModalPath" placeholder="/path/to/folder">
+            <button type="button" class="btn btn-sm" id="btnMountModalBrowse">Browse…</button>
+          </div>
+        </div>
+        <div class="toggle-row" style="border: none; padding-bottom: 0;">
+          <div>
+            <div class="toggle-label">Read-Only Folder</div>
+            <div class="toggle-sub">Allow browsing and downloading this folder, but block uploads or deletions.</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="mountModalReadOnly">
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close="modalShareMount">Cancel</button>
+        <button type="button" class="btn btn-primary" id="btnSaveMountModal">Add Shared Folder</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: Create Temporary Share Link -->
+  <div class="modal-backdrop hidden" id="modalCreateLink">
+    <div class="modal" style="max-width: 500px;">
+      <div class="modal-header">
+        <h3 class="modal-title">Create Temporary Share Link</h3>
+        <button type="button" class="btn btn-sm btn-ghost" data-close="modalCreateLink">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="linkFormStep">
+          <div class="field">
+            <label class="field-label">Sharing</label>
+            <div class="mono small" id="linkTargetPath">/</div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label class="field-label" for="linkExpiresSelect">Expires After</label>
+              <select class="select" id="linkExpiresSelect">
+                <option value="1">1 hour</option>
+                <option value="24" selected>24 hours</option>
+                <option value="168">7 days</option>
+                <option value="720">30 days</option>
+                <option value="0">Never</option>
+              </select>
+            </div>
+            <div class="field">
+              <label class="field-label" for="linkMaxDownloads">Max Downloads</label>
+              <input type="number" class="input input-mono" id="linkMaxDownloads" min="0" value="0">
+              <div class="field-hint">0 = unlimited, 1 = one-time link</div>
+            </div>
+          </div>
+          <div class="field">
+            <label class="field-label" for="linkPasswordInput">Optional Password</label>
+            <input type="password" class="input" id="linkPasswordInput" placeholder="Leave blank for open link" autocomplete="new-password">
+          </div>
+        </div>
+
+        <div id="linkResultStep" class="hidden">
+          <div class="url-box">
+            <div class="url-label">Shareable Link</div>
+            <div class="url-value" id="createdLinkUrl"></div>
+            <div class="url-actions">
+              <button type="button" class="btn btn-sm btn-primary" id="btnCopyCreatedLink">Copy Link</button>
+              <a class="btn btn-sm" id="btnOpenCreatedLink" href="#" target="_blank" rel="noopener">Open ↗</a>
+            </div>
+          </div>
+          <div class="qr-wrap">
+            <div class="qr-box" id="createdLinkQR"></div>
+            <div class="qr-caption">Scan to open or download directly on any device on your Wi-Fi.</div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" data-close="modalCreateLink">Close</button>
+        <button type="button" class="btn btn-primary" id="btnConfirmCreateLink">Generate Link</button>
+      </div>
+    </div>
+  </div>
+
   <!-- MODAL: File Preview -->
   <div class="modal-backdrop hidden" id="modalPreview">
     <div class="modal modal-lg">
@@ -699,6 +929,11 @@
         </div>
       </div>
       <div class="modal-body">
+        <div class="preview-nav hidden" id="previewNav">
+          <button type="button" class="btn btn-sm" id="btnPreviewPrev">← Previous</button>
+          <span class="small muted" id="previewCounter"></span>
+          <button type="button" class="btn btn-sm" id="btnPreviewNext">Next →</button>
+        </div>
         <div class="preview-box" id="previewBox"></div>
       </div>
     </div>

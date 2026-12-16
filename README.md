@@ -8,9 +8,16 @@
 - **Simple / Advanced Mode Toggle**
   - **Simple Mode (Default):** Guided 3-step setup (Pick Folder → Open or Password-Protected + Read-Only/Read-Write → Copy URL, Scan QR Code, or follow step-by-step OS connect guides).
   - **Advanced Mode:** Multi-user accounts with bcrypt password hashing, per-user subfolder isolation & read-only controls, bind interface/port/prefix customization, 1-click self-signed HTTPS/TLS certificate generation, CORS, max upload size limits, hidden dotfile filtering, live SSE request log, CLI helpers (`curl`, `rclone`), and JSON config export/import.
-- **Built-in Web File Browser**
-  - Manage files directly from the Control Panel (even before starting the server).
-  - Any device on your Wi-Fi can also open the server root URL in a browser to drag-and-drop upload, download, rename, delete, and preview images, text/code, PDF, audio, and video — respecting the exact same login & read-only permissions.
+- **Built-in Web File Browser & Photo Gallery**
+  - Manage files directly from the Control Panel (even before starting the server) or from any browser on your network.
+  - **List & Photo Grid views** with lazy image thumbnails and a keyboard-navigable lightbox gallery (images, text/code, PDF, audio, video).
+  - **Download as ZIP** (streamed on the fly for any folder or multi-selected items) and **whole-folder drag-and-drop uploads**.
+- **Multiple Shared Folders & Safe Recycle Bin**
+  - Mount multiple local folders simultaneously under clean virtual names (e.g. `/Photos`, `/Documents`) with per-folder Read-Only controls.
+  - Built-in **Recycle Bin** intercepts deletes from both WebDAV clients and the Web File Browser so files can be restored with one click.
+- **Temporary Share Links & Brute-Force Protection**
+  - Generate expiring, password-protected, or one-time download links (`/s/<token>`) with QR codes for individual files or folders (including folder ZIP downloads).
+  - Per-IP **brute-force rate limiting** automatically returns HTTP `429` after repeated failed logins, with live unblock controls in Advanced Mode.
 - **Broad WebDAV Compatibility** — Full RFC 4918 WebDAV (`PROPFIND`, `MKCOL`, `PUT`, `DELETE`, `MOVE`, `COPY`, `LOCK`, `UNLOCK`, `OPTIONS`) with `DAV: 1, 2` and `MS-Author-Via: DAV` headers for Windows File Explorer, macOS Finder, Linux GNOME/KDE, rclone, Cyberduck, and mobile WebDAV apps.
 - **Secure by Default** — The Control Panel binds exclusively to `127.0.0.1` so visitors on your network cannot modify server settings or browse outside the shared folder.
 

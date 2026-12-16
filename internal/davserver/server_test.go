@@ -19,7 +19,10 @@ import (
 	"easydav/internal/admin"
 	"easydav/internal/config"
 	"easydav/internal/davserver"
+	"easydav/internal/ratelimit"
+	"easydav/internal/sharelinks"
 	"easydav/internal/tlsgen"
+	"easydav/internal/trash"
 	"easydav/internal/ui"
 )
 
@@ -363,4 +366,133 @@ func TestSharedBrowserAPICORSAndLogSubscription(t *testing.T) {
 	if len(mgr.Logs()) != 0 {
 		t.Fatalf("expected 0 logs after ClearLogs, got %d", len(mgr.Logs()))
 	}
+}
+
+func TestMultiMountTrashShareLinksZIPAndRateLimit(t *testing.T) {
+	root := t.TempDir()
+	photosDir := filepath.Join(root, "photos")
+	docsDir := filepath.Join(root, "docs")
+	_ = os.MkdirAll(photosDir, 0o755)
+	_ = os.MkdirAll(docsDir, 0o755)
+	_ = os.WriteFile(filepath.Join(photosDir, "sunset.txt"), []byte("golden-hour"), 0o644)
+	_ = os.WriteFile(filepath.Join(docsDir, "readme.txt"), []byte("read-only-doc"), 0o644)
+
+	assets, err := ui.Assets()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hash, _ := config.HashPassword("correctpw")
+	port := getFreePort(t)
+	cfg := config.Default()
+	cfg.Host = "127.0.0.1"
+	cfg.Port = port
+	cfg.AuthEnabled = true
+	cfg.TrashEnabled = true
+	cfg.RateLimitEnabled = true
+	cfg.RateLimitMaxAttempts = 2
+	cfg.RateLimitWindowMin = 5
+	cfg.Shares = []config.ShareMount{
+		{Name: "Photos", Path: photosDir, ReadOnly: false},
+		{Name: "Docs", Path: docsDir, ReadOnly: true},
+	}
+	cfg.Users = []config.User{
+		{Username: "owner", PasswordHash: hash, ReadOnly: false, SubPath: "/"},
+	}
+
+	trashMgr := trash.NewManager(filepath.Join(root, "trash"))
+	linkStore := sharelinks.NewStore(filepath.Join(root, "links.json"))
+	limiter := ratelimit.New(true, 2, 5*time.Minute)
+
+	mgr := davserver.NewManager(assets)
+	mgr.SetExtras(trashMgr, linkStore, limiter)
+	if err := mgr.Start(cfg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer mgr.Stop()
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	client := &http.Client{}
+
+	// 1. Multi-mount PROPFIND lists Photos & Docs
+	req, _ := http.NewRequest("PROPFIND", base+"/dav/", nil)
+	req.Header.Set("Depth", "1")
+	req.SetBasicAuth("owner", "correctpw")
+	resp, err := client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusMultiStatus {
+		t.Fatalf("multi-mount PROPFIND failed: err=%v status=%v", err, resp)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), "Photos") || !strings.Contains(string(body), "Docs") {
+		t.Fatalf("expected both Photos and Docs in PROPFIND, got: %s", string(body))
+	}
+
+	// 2. WebDAV DELETE moves file to Trash instead of permanent delete
+	req, _ = http.NewRequest(http.MethodDelete, base+"/dav/Photos/sunset.txt", nil)
+	req.SetBasicAuth("owner", "correctpw")
+	resp, err = client.Do(req)
+	if err != nil || (resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK) {
+		t.Fatalf("WebDAV DELETE failed: err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+	trashed, _ := trashMgr.List()
+	if len(trashed) != 1 || trashed[0].Name != "sunset.txt" {
+		t.Fatalf("expected sunset.txt in Recycle Bin, got %+v", trashed)
+	}
+	if _, err := trashMgr.Restore(trashed[0].ID); err != nil {
+		t.Fatalf("Restore from trash failed: %v", err)
+	}
+
+	// 3. Temporary Share Link works WITHOUT Basic Auth (including max_downloads=1 expiry)
+	link, err := linkStore.Create(sharelinks.CreateOptions{
+		Path:         "/Photos/sunset.txt",
+		MaxDownloads: 1,
+	})
+	if err != nil {
+		t.Fatalf("Create share link: %v", err)
+	}
+	resp, err = client.Get(base + "/s/" + link.Token + "?dl=1")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("share link download failed: err=%v status=%v", err, resp)
+	}
+	dlBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(dlBytes) != "golden-hour" {
+		t.Fatalf("unexpected share link content: %q", string(dlBytes))
+	}
+	// Second download exceeds MaxDownloads=1 -> 410 Gone
+	resp, err = client.Get(base + "/s/" + link.Token + "?dl=1")
+	if err != nil || resp.StatusCode != http.StatusGone {
+		t.Fatalf("expected 410 Gone after max downloads, got err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+
+	// 4. Folder share link ZIP download
+	folderLink, err := linkStore.Create(sharelinks.CreateOptions{Path: "/Docs", IsDir: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = client.Get(base + "/s/" + folderLink.Token + "?zip=1")
+	if err != nil || resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/zip" {
+		t.Fatalf("folder share ZIP failed: err=%v status=%v ct=%q", err, resp, resp.Header.Get("Content-Type"))
+	}
+	resp.Body.Close()
+
+	// 5. Brute-force rate limiter blocks after 2 failed logins with HTTP 429
+	badReq1, _ := http.NewRequest(http.MethodGet, base+"/dav/Docs/readme.txt", nil)
+	badReq1.SetBasicAuth("owner", "wrong1")
+	resp, _ = client.Do(badReq1)
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on 1st failure, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	badReq2, _ := http.NewRequest(http.MethodGet, base+"/dav/Docs/readme.txt", nil)
+	badReq2.SetBasicAuth("owner", "wrong2")
+	resp, _ = client.Do(badReq2)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests on 2nd failure, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
 }

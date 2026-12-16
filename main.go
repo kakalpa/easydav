@@ -116,6 +116,7 @@ func main() {
 	}
 
 	davMgr := davserver.NewManager(uiAssets)
+	adminSrv := admin.NewServer(cfg, cfgPath, davMgr, uiAssets, Version)
 
 	if *autoStartFlag || cfg.AutoStart {
 		if err := davMgr.Start(cfg); err != nil {
@@ -126,7 +127,6 @@ func main() {
 		}
 	}
 
-	adminSrv := admin.NewServer(cfg, cfgPath, davMgr, uiAssets, Version)
 	ln, actualPort, err := netinfo.FindAvailableListener("127.0.0.1", *uiPortFlag)
 	if err != nil {
 		log.Fatalf("EasyDAV: failed to start Control Panel listener: %v", err)

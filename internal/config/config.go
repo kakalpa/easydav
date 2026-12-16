@@ -28,48 +28,65 @@ type PublicUser struct {
 	SubPath     string `json:"sub_path"`
 }
 
+// ShareMount maps a virtual top-level folder name to a local directory.
+type ShareMount struct {
+	Name     string `json:"name"`
+	Path     string `json:"path"`
+	ReadOnly bool   `json:"read_only"`
+}
+
 // Config holds all persistent EasyDAV settings.
 type Config struct {
-	SharedDir        string `json:"shared_dir"`
-	Host             string `json:"host"`
-	Port             int    `json:"port"`
-	Prefix           string `json:"prefix"`
-	AuthEnabled      bool   `json:"auth_enabled"`
-	ReadOnly         bool   `json:"read_only"`
-	ShowHidden       bool   `json:"show_hidden"`
-	EnableWebBrowser bool   `json:"enable_web_browser"`
-	EnableCORS       bool   `json:"enable_cors"`
-	MaxUploadMB      int64  `json:"max_upload_mb"`
-	AutoStart        bool   `json:"auto_start"`
-	CheckUpdates     bool   `json:"check_updates"`
-	AutoUpdate       bool   `json:"auto_update"`
-	TLSEnabled       bool   `json:"tls_enabled"`
-	TLSCertFile      string `json:"tls_cert_file"`
-	TLSKeyFile       string `json:"tls_key_file"`
-	UIMode           string `json:"ui_mode"`
-	Users            []User `json:"users"`
+	SharedDir            string       `json:"shared_dir"`
+	Shares               []ShareMount `json:"shares"`
+	Host                 string       `json:"host"`
+	Port                 int          `json:"port"`
+	Prefix               string       `json:"prefix"`
+	AuthEnabled          bool         `json:"auth_enabled"`
+	ReadOnly             bool         `json:"read_only"`
+	ShowHidden           bool         `json:"show_hidden"`
+	TrashEnabled         bool         `json:"trash_enabled"`
+	EnableWebBrowser     bool         `json:"enable_web_browser"`
+	EnableCORS           bool         `json:"enable_cors"`
+	MaxUploadMB          int64        `json:"max_upload_mb"`
+	AutoStart            bool         `json:"auto_start"`
+	CheckUpdates         bool         `json:"check_updates"`
+	AutoUpdate           bool         `json:"auto_update"`
+	RateLimitEnabled     bool         `json:"rate_limit_enabled"`
+	RateLimitMaxAttempts int          `json:"rate_limit_max_attempts"`
+	RateLimitWindowMin   int          `json:"rate_limit_window_min"`
+	TLSEnabled           bool         `json:"tls_enabled"`
+	TLSCertFile          string       `json:"tls_cert_file"`
+	TLSKeyFile           string       `json:"tls_key_file"`
+	UIMode               string       `json:"ui_mode"`
+	Users                []User       `json:"users"`
 }
 
 // PublicConfig is returned by the Control Panel API without exposing password hashes.
 type PublicConfig struct {
-	SharedDir        string       `json:"shared_dir"`
-	Host             string       `json:"host"`
-	Port             int          `json:"port"`
-	Prefix           string       `json:"prefix"`
-	AuthEnabled      bool         `json:"auth_enabled"`
-	ReadOnly         bool         `json:"read_only"`
-	ShowHidden       bool         `json:"show_hidden"`
-	EnableWebBrowser bool         `json:"enable_web_browser"`
-	EnableCORS       bool         `json:"enable_cors"`
-	MaxUploadMB      int64        `json:"max_upload_mb"`
-	AutoStart        bool         `json:"auto_start"`
-	CheckUpdates     bool         `json:"check_updates"`
-	AutoUpdate       bool         `json:"auto_update"`
-	TLSEnabled       bool         `json:"tls_enabled"`
-	TLSCertFile      string       `json:"tls_cert_file"`
-	TLSKeyFile       string       `json:"tls_key_file"`
-	UIMode           string       `json:"ui_mode"`
-	Users            []PublicUser `json:"users"`
+	SharedDir            string       `json:"shared_dir"`
+	Shares               []ShareMount `json:"shares"`
+	Host                 string       `json:"host"`
+	Port                 int          `json:"port"`
+	Prefix               string       `json:"prefix"`
+	AuthEnabled          bool         `json:"auth_enabled"`
+	ReadOnly             bool         `json:"read_only"`
+	ShowHidden           bool         `json:"show_hidden"`
+	TrashEnabled         bool         `json:"trash_enabled"`
+	EnableWebBrowser     bool         `json:"enable_web_browser"`
+	EnableCORS           bool         `json:"enable_cors"`
+	MaxUploadMB          int64        `json:"max_upload_mb"`
+	AutoStart            bool         `json:"auto_start"`
+	CheckUpdates         bool         `json:"check_updates"`
+	AutoUpdate           bool         `json:"auto_update"`
+	RateLimitEnabled     bool         `json:"rate_limit_enabled"`
+	RateLimitMaxAttempts int          `json:"rate_limit_max_attempts"`
+	RateLimitWindowMin   int          `json:"rate_limit_window_min"`
+	TLSEnabled           bool         `json:"tls_enabled"`
+	TLSCertFile          string       `json:"tls_cert_file"`
+	TLSKeyFile           string       `json:"tls_key_file"`
+	UIMode               string       `json:"ui_mode"`
+	Users                []PublicUser `json:"users"`
 }
 
 // DefaultConfigDir returns the OS-appropriate config directory for EasyDAV.
@@ -103,22 +120,27 @@ func DefaultSharedDir() string {
 // Default returns a beginner-friendly initial configuration.
 func Default() *Config {
 	return &Config{
-		SharedDir:        DefaultSharedDir(),
-		Host:             "0.0.0.0",
-		Port:             8081,
-		Prefix:           "/dav",
-		AuthEnabled:      false,
-		ReadOnly:         false,
-		ShowHidden:       false,
-		EnableWebBrowser: true,
-		EnableCORS:       false,
-		MaxUploadMB:      512,
-		AutoStart:        false,
-		CheckUpdates:     true,
-		AutoUpdate:       false,
-		TLSEnabled:       false,
-		UIMode:           "simple",
-		Users:            []User{},
+		SharedDir:            DefaultSharedDir(),
+		Shares:               []ShareMount{},
+		Host:                 "0.0.0.0",
+		Port:                 8081,
+		Prefix:               "/dav",
+		AuthEnabled:          false,
+		ReadOnly:             false,
+		ShowHidden:           false,
+		TrashEnabled:         true,
+		EnableWebBrowser:     true,
+		EnableCORS:           false,
+		MaxUploadMB:          512,
+		AutoStart:            false,
+		CheckUpdates:         true,
+		AutoUpdate:           false,
+		RateLimitEnabled:     true,
+		RateLimitMaxAttempts: 10,
+		RateLimitWindowMin:   5,
+		TLSEnabled:           false,
+		UIMode:               "simple",
+		Users:                []User{},
 	}
 }
 
@@ -139,9 +161,39 @@ func (c *Config) Normalize() {
 	if c.MaxUploadMB < 0 {
 		c.MaxUploadMB = 0
 	}
+	if c.RateLimitMaxAttempts < 1 {
+		c.RateLimitMaxAttempts = 10
+	}
+	if c.RateLimitWindowMin < 1 {
+		c.RateLimitWindowMin = 5
+	}
 	if c.UIMode != "simple" && c.UIMode != "advanced" {
 		c.UIMode = "simple"
 	}
+	if c.Shares == nil {
+		c.Shares = []ShareMount{}
+	}
+	cleanShares := make([]ShareMount, 0, len(c.Shares))
+	seenNames := map[string]struct{}{}
+	for _, s := range c.Shares {
+		name := strings.TrimSpace(s.Name)
+		name = strings.Trim(name, `/\`)
+		dir := strings.TrimSpace(s.Path)
+		if name == "" || dir == "" || strings.ContainsAny(name, `/\:*?"<>|`+"\x00") || name == "." || name == ".." {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, dup := seenNames[key]; dup {
+			continue
+		}
+		seenNames[key] = struct{}{}
+		cleanShares = append(cleanShares, ShareMount{
+			Name:     name,
+			Path:     filepath.Clean(dir),
+			ReadOnly: s.ReadOnly,
+		})
+	}
+	c.Shares = cleanShares
 	if c.Users == nil {
 		c.Users = []User{}
 	}
@@ -194,25 +246,32 @@ func (c *Config) ToPublic() PublicConfig {
 			SubPath:     NormalizeSubPath(u.SubPath),
 		}
 	}
+	shares := make([]ShareMount, len(c.Shares))
+	copy(shares, c.Shares)
 	return PublicConfig{
-		SharedDir:        c.SharedDir,
-		Host:             c.Host,
-		Port:             c.Port,
-		Prefix:           c.Prefix,
-		AuthEnabled:      c.AuthEnabled,
-		ReadOnly:         c.ReadOnly,
-		ShowHidden:       c.ShowHidden,
-		EnableWebBrowser: c.EnableWebBrowser,
-		EnableCORS:       c.EnableCORS,
-		MaxUploadMB:      c.MaxUploadMB,
-		AutoStart:        c.AutoStart,
-		CheckUpdates:     c.CheckUpdates,
-		AutoUpdate:       c.AutoUpdate,
-		TLSEnabled:       c.TLSEnabled,
-		TLSCertFile:      c.TLSCertFile,
-		TLSKeyFile:       c.TLSKeyFile,
-		UIMode:           c.UIMode,
-		Users:            users,
+		SharedDir:            c.SharedDir,
+		Shares:               shares,
+		Host:                 c.Host,
+		Port:                 c.Port,
+		Prefix:               c.Prefix,
+		AuthEnabled:          c.AuthEnabled,
+		ReadOnly:             c.ReadOnly,
+		ShowHidden:           c.ShowHidden,
+		TrashEnabled:         c.TrashEnabled,
+		EnableWebBrowser:     c.EnableWebBrowser,
+		EnableCORS:           c.EnableCORS,
+		MaxUploadMB:          c.MaxUploadMB,
+		AutoStart:            c.AutoStart,
+		CheckUpdates:         c.CheckUpdates,
+		AutoUpdate:           c.AutoUpdate,
+		RateLimitEnabled:     c.RateLimitEnabled,
+		RateLimitMaxAttempts: c.RateLimitMaxAttempts,
+		RateLimitWindowMin:   c.RateLimitWindowMin,
+		TLSEnabled:           c.TLSEnabled,
+		TLSCertFile:          c.TLSCertFile,
+		TLSKeyFile:           c.TLSKeyFile,
+		UIMode:               c.UIMode,
+		Users:                users,
 	}
 }
 
@@ -221,6 +280,8 @@ func (c *Config) Clone() *Config {
 	cp := *c
 	cp.Users = make([]User, len(c.Users))
 	copy(cp.Users, c.Users)
+	cp.Shares = make([]ShareMount, len(c.Shares))
+	copy(cp.Shares, c.Shares)
 	return &cp
 }
 

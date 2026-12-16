@@ -17,8 +17,18 @@
     simpleReadOnly: false,
     fbPath: "/",
     fbEntries: [],
+    fbIsVirtualRoot: false,
+    fbViewMode: localStorage.getItem("easydav-fb-view") || "list",
+    fbSubTab: "browser",
+    fbSelected: new Set(),
+    galleryItems: [],
+    galleryIdx: -1,
+    trashCount: 0,
+    shareLinkCount: 0,
     pickerPath: "",
     pickerParent: "",
+    pickerTarget: "primary",
+    creatingLinkPath: "",
     logs: [],
     logStream: null,
     editingUser: null,
@@ -195,11 +205,27 @@
       panel.classList.toggle("hidden", panel.id !== "tab-" + tab);
     });
     if (tab === "files") {
-      loadFiles(state.fbPath);
+      switchFilesSubTab(state.fbSubTab);
+    }
+    if (tab === "settings") {
+      loadRateLimitStatus();
     }
     if (tab === "logs") {
       loadLogs();
     }
+  }
+
+  function switchFilesSubTab(sub) {
+    state.fbSubTab = sub;
+    document.querySelectorAll("[data-subtab]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.subtab === sub);
+    });
+    ["browser", "links", "trash"].forEach((id) => {
+      $("filesView-" + id).classList.toggle("hidden", id !== sub);
+    });
+    if (sub === "browser") loadFiles(state.fbPath);
+    if (sub === "links") loadShareLinks();
+    if (sub === "trash") loadTrash();
   }
 
   // Status & Config rendering
@@ -210,6 +236,8 @@
       state.config = data.config;
       state.service = data.service || null;
       state.update = data.update || null;
+      state.trashCount = data.trash_count || 0;
+      state.shareLinkCount = data.share_link_count || 0;
       state.interfaces = data.interfaces || [];
       state.platform = data.platform;
       renderAll();
@@ -267,10 +295,14 @@
     $("statRequests").textContent = String(st.request_count || 0);
     $("statBytes").textContent = formatBytes(st.bytes_out || 0);
 
-    // Folder input (don't overwrite if user is actively typing in it)
+    // Folder(s) to share
     if (document.activeElement !== $("inputSharedDir")) {
       $("inputSharedDir").value = cfg.shared_dir || "";
     }
+    renderShareMountsUI();
+
+    $("trashCountPill").textContent = `(${state.trashCount})`;
+    $("linksCountPill").textContent = `(${state.shareLinkCount})`;
 
     // Simple Access choices
     state.simpleAuthEnabled = !!cfg.auth_enabled;
@@ -289,10 +321,16 @@
     if (document.activeElement !== $("advMaxUpload")) $("advMaxUpload").value = cfg.max_upload_mb;
     $("chkAdvWebBrowser").checked = !!cfg.enable_web_browser;
     $("chkAdvShowHidden").checked = !!cfg.show_hidden;
+    $("chkAdvTrash").checked = !!cfg.trash_enabled;
     $("chkAdvCORS").checked = !!cfg.enable_cors;
     $("chkAdvAutoStart").checked = !!cfg.auto_start;
     $("chkAdvCheckUpdates").checked = !!cfg.check_updates;
     $("chkAdvAutoUpdate").checked = !!cfg.auto_update;
+    $("chkAdvRateLimit").checked = !!cfg.rate_limit_enabled;
+    if (document.activeElement !== $("advRateMax")) $("advRateMax").value = cfg.rate_limit_max_attempts || 10;
+    if (document.activeElement !== $("advRateWindow")) $("advRateWindow").value = cfg.rate_limit_window_min || 5;
+    $("advRateBadge").textContent = cfg.rate_limit_enabled ? "Active" : "Disabled";
+    $("advRateBadge").className = "badge " + (cfg.rate_limit_enabled ? "badge-ok" : "badge-neutral");
 
     // TLS settings
     $("chkAdvTLS").checked = !!cfg.tls_enabled;
@@ -753,8 +791,68 @@
     }
   }
 
+  // Multi-Share Virtual Mounts UI
+  function renderShareMountsUI() {
+    const shares = (state.config && state.config.shares) || [];
+    const multi = shares.length > 0;
+    $("singleFolderBox").classList.toggle("hidden", multi);
+    $("multiSharesBox").classList.toggle("hidden", !multi);
+    if (!multi) return;
+
+    const listEl = $("shareMountsList");
+    listEl.innerHTML = shares
+      .map(
+        (s, idx) => `
+      <div class="share-mount-row">
+        <div style="min-width: 0; flex: 1;">
+          <div><strong>📁 /${esc(s.name)}</strong> ${s.read_only ? '<span class="badge badge-warn">Read-Only</span>' : '<span class="badge badge-ok">Read &amp; Write</span>'}</div>
+          <div class="mono small muted" style="word-break: break-all;">${esc(s.path)}</div>
+        </div>
+        <div style="display: flex; gap: 6px;">
+          <button type="button" class="btn btn-sm" data-toggle-mount-ro="${idx}">${s.read_only ? "Make Writable" : "Read-Only"}</button>
+          <button type="button" class="btn btn-sm btn-danger" data-remove-mount="${idx}">Remove</button>
+        </div>
+      </div>`
+      )
+      .join("");
+
+    listEl.querySelectorAll("[data-toggle-mount-ro]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = parseInt(btn.dataset.toggleMountRo, 10);
+        const next = shares.map((m, i) => (i === idx ? { ...m, read_only: !m.read_only } : m));
+        await saveSharesList(next, "Updated folder permission");
+      });
+    });
+
+    listEl.querySelectorAll("[data-remove-mount]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = parseInt(btn.dataset.removeMount, 10);
+        const next = shares.filter((_, i) => i !== idx);
+        await saveSharesList(next, next.length === 0 ? "Switched back to single shared folder" : "Removed shared folder");
+      });
+    });
+  }
+
+  async function saveSharesList(shares, successMsg) {
+    try {
+      const data = await api("/api/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shares, apply_now: true }),
+      });
+      state.config = data.config;
+      state.status = data.status;
+      state.fbPath = "/";
+      renderAll();
+      toast(successMsg, "success");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
   // Folder Picker Modal
-  async function openFolderPicker(initialPath) {
+  async function openFolderPicker(initialPath, target) {
+    state.pickerTarget = target || "primary";
     $("modalFolderPicker").classList.remove("hidden");
     await browseLocalFolder(initialPath || $("inputSharedDir").value || "");
   }
@@ -820,22 +918,65 @@
     setTimeout(() => (existing ? $("userModalPass") : $("userModalName")).focus(), 40);
   }
 
-  // Built-in File Browser (Control Panel)
+  // Built-in File Browser (Control Panel) — List, Photo Grid, ZIP, Folder Upload, Share Links & Trash
+  function setFbViewMode(mode) {
+    state.fbViewMode = mode === "grid" ? "grid" : "list";
+    localStorage.setItem("easydav-fb-view", state.fbViewMode);
+    $("btnFbViewList").classList.toggle("active", state.fbViewMode === "list");
+    $("btnFbViewGrid").classList.toggle("active", state.fbViewMode === "grid");
+    $("fbListWrap").classList.toggle("hidden", state.fbViewMode !== "list");
+    $("fbGridWrap").classList.toggle("hidden", state.fbViewMode !== "grid");
+    renderFileTable();
+  }
+
+  function updateFbBulkBar() {
+    const count = state.fbSelected.size;
+    $("fbBulkBar").classList.toggle("hidden", count === 0);
+    $("fbBulkCount").textContent = `${count} item${count === 1 ? "" : "s"} selected`;
+    $("btnFbBulkDelete").classList.toggle("hidden", state.fbIsVirtualRoot);
+  }
+
+  function triggerAdminZip(paths) {
+    if (!paths || paths.length === 0) return;
+    const form = document.createElement("form");
+    form.method = "POST";
+    form.action = "/api/files/zip";
+    form.style.display = "none";
+    for (const p of paths) {
+      const inp = document.createElement("input");
+      inp.type = "hidden";
+      inp.name = "path";
+      inp.value = p;
+      form.appendChild(inp);
+    }
+    document.body.appendChild(form);
+    form.submit();
+    setTimeout(() => form.remove(), 1000);
+  }
+
   async function loadFiles(relPath) {
     try {
       const data = await api(`/api/files/list?path=${encodeURIComponent(relPath || "/")}`);
       state.fbPath = data.path || "/";
       state.fbEntries = data.entries || [];
+      state.fbIsVirtualRoot = !!data.is_virtual_root;
+      state.fbSelected.clear();
+      $("fbSelectAll").checked = false;
+      $("btnFbNewFolder").disabled = state.fbIsVirtualRoot;
+      $("btnFbUpload").disabled = state.fbIsVirtualRoot;
+      $("btnFbUploadFolder").disabled = state.fbIsVirtualRoot;
+      $("fbDropzone").classList.toggle("hidden", state.fbIsVirtualRoot);
+      updateFbBulkBar();
       renderBreadcrumbs();
       renderFileTable();
     } catch (err) {
-      $("fbTableBody").innerHTML = `<tr><td colspan="4" class="empty-state">${esc(err.message)}</td></tr>`;
+      $("fbTableBody").innerHTML = `<tr><td colspan="5" class="empty-state">${esc(err.message)}</td></tr>`;
     }
   }
 
   function renderBreadcrumbs() {
     const parts = state.fbPath.split("/").filter(Boolean);
-    let html = `<button type="button" class="crumb-btn" data-path="/">Shared Folder</button>`;
+    let html = `<button type="button" class="crumb-btn" data-path="/">Shared Folders</button>`;
     let acc = "";
     for (const p of parts) {
       acc += "/" + p;
@@ -848,18 +989,64 @@
     });
   }
 
-  function renderFileTable() {
+  function filteredFbEntries() {
     const query = ($("fbSearch").value || "").trim().toLowerCase();
-    const entries = state.fbEntries.filter((e) => !query || e.name.toLowerCase().includes(query));
+    return state.fbEntries.filter((e) => !query || e.name.toLowerCase().includes(query));
+  }
+
+  function renderFileTable() {
+    const entries = filteredFbEntries();
+
+    if (state.fbViewMode === "grid") {
+      const wrap = $("fbGridWrap");
+      if (entries.length === 0) {
+        wrap.innerHTML = `<div class="empty-state" style="grid-column: 1 / -1;">This folder is empty.</div>`;
+        return;
+      }
+      wrap.innerHTML = entries
+        .map((e) => {
+          const checked = state.fbSelected.has(e.path);
+          const thumb =
+            e.preview_kind === "image"
+              ? `<img src="/api/files/download?path=${encodeURIComponent(e.path)}" alt="${esc(e.name)}" loading="lazy">`
+              : `<span>${fileIcon(e)}</span>`;
+          return `
+          <div class="grid-card ${checked ? "selected" : ""}">
+            <input type="checkbox" class="grid-check" data-fb-select="${esc(e.path)}" ${checked ? "checked" : ""}>
+            <div class="grid-thumb" data-open="${esc(e.path)}" data-dir="${e.is_dir ? "1" : "0"}">${thumb}</div>
+            <div class="grid-meta">
+              <div class="grid-name" data-open="${esc(e.path)}" data-dir="${e.is_dir ? "1" : "0"}" title="${esc(e.name)}">${esc(e.name)}</div>
+              <div class="grid-sub">
+                <span>${e.is_dir ? "Folder" : formatBytes(e.size)}</span>
+                <span>${formatDate(e.mod_time)}</span>
+              </div>
+              <div class="grid-actions">
+                <button type="button" class="btn btn-sm" data-share-link="${esc(e.path)}">Share</button>
+                ${
+                  e.is_dir
+                    ? `<a class="btn btn-sm" href="/api/files/zip?path=${encodeURIComponent(e.path)}">ZIP</a>`
+                    : `<a class="btn btn-sm" href="/api/files/download?path=${encodeURIComponent(e.path)}&dl=1" download>Download</a>`
+                }
+                ${!state.fbIsVirtualRoot ? `<button type="button" class="btn btn-sm btn-danger" data-delete="${esc(e.path)}" data-name="${esc(e.name)}">Delete</button>` : ""}
+              </div>
+            </div>
+          </div>`;
+        })
+        .join("");
+      bindFbEntryActions(wrap);
+      return;
+    }
+
     const tbody = $("fbTableBody");
     if (entries.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="4" class="empty-state">${query ? "No matching files." : "This folder is empty. Drag & drop files above or create a new folder."}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" class="empty-state">${$("fbSearch").value ? "No matching files." : "This folder is empty. Drag & drop files or folders above, or create a new folder."}</td></tr>`;
       return;
     }
     tbody.innerHTML = entries
       .map(
         (e) => `
       <tr>
+        <td class="checkbox-cell"><input type="checkbox" data-fb-select="${esc(e.path)}" ${state.fbSelected.has(e.path) ? "checked" : ""}></td>
         <td>
           <button type="button" class="file-link" data-open="${esc(e.path)}" data-dir="${e.is_dir ? "1" : "0"}">
             <span>${fileIcon(e)}</span>
@@ -870,16 +1057,33 @@
         <td class="muted small">${formatDate(e.mod_time)}</td>
         <td style="text-align:right;">
           <div class="row-actions">
-            ${!e.is_dir ? `<a class="btn btn-sm" href="/api/files/download?path=${encodeURIComponent(e.path)}&dl=1" download>Download</a>` : ""}
-            <button type="button" class="btn btn-sm" data-rename="${esc(e.path)}" data-name="${esc(e.name)}">Rename</button>
-            <button type="button" class="btn btn-sm btn-danger" data-delete="${esc(e.path)}" data-name="${esc(e.name)}">Delete</button>
+            <button type="button" class="btn btn-sm" data-share-link="${esc(e.path)}" title="Create temporary share link">Share</button>
+            ${
+              e.is_dir
+                ? `<a class="btn btn-sm" href="/api/files/zip?path=${encodeURIComponent(e.path)}">ZIP</a>`
+                : `<a class="btn btn-sm" href="/api/files/download?path=${encodeURIComponent(e.path)}&dl=1" download>Download</a>`
+            }
+            ${!state.fbIsVirtualRoot ? `<button type="button" class="btn btn-sm" data-rename="${esc(e.path)}" data-name="${esc(e.name)}">Rename</button>` : ""}
+            ${!state.fbIsVirtualRoot ? `<button type="button" class="btn btn-sm btn-danger" data-delete="${esc(e.path)}" data-name="${esc(e.name)}">Delete</button>` : ""}
           </div>
         </td>
       </tr>`
       )
       .join("");
+    bindFbEntryActions(tbody);
+  }
 
-    tbody.querySelectorAll("[data-open]").forEach((btn) => {
+  function bindFbEntryActions(root) {
+    root.querySelectorAll("[data-fb-select]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        if (cb.checked) state.fbSelected.add(cb.dataset.fbSelect);
+        else state.fbSelected.delete(cb.dataset.fbSelect);
+        if (cb.closest(".grid-card")) cb.closest(".grid-card").classList.toggle("selected", cb.checked);
+        updateFbBulkBar();
+      });
+    });
+
+    root.querySelectorAll("[data-open]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const p = btn.dataset.open;
         if (btn.dataset.dir === "1") {
@@ -891,7 +1095,11 @@
       });
     });
 
-    tbody.querySelectorAll("[data-rename]").forEach((btn) => {
+    root.querySelectorAll("[data-share-link]").forEach((btn) => {
+      btn.addEventListener("click", () => openCreateLinkModal(btn.dataset.shareLink));
+    });
+
+    root.querySelectorAll("[data-rename]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const nextName = prompt("Rename to:", btn.dataset.name);
         if (!nextName || nextName.trim() === btn.dataset.name) return;
@@ -909,16 +1117,22 @@
       });
     });
 
-    tbody.querySelectorAll("[data-delete]").forEach((btn) => {
+    root.querySelectorAll("[data-delete]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        if (!confirm(`Permanently delete "${btn.dataset.name}"?`)) return;
+        const useTrash = state.config && state.config.trash_enabled;
+        const msg = useTrash
+          ? `Move "${btn.dataset.name}" to the Recycle Bin?`
+          : `Permanently delete "${btn.dataset.name}"?`;
+        if (!confirm(msg)) return;
         try {
-          await api("/api/files/delete", {
+          const data = await api("/api/files/delete", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ path: btn.dataset.delete }),
           });
-          toast(`Deleted "${btn.dataset.name}"`, "success");
+          state.trashCount = data.trash_count ?? state.trashCount;
+          $("trashCountPill").textContent = `(${state.trashCount})`;
+          toast(data.trashed ? `Moved "${btn.dataset.name}" to Recycle Bin` : `Deleted "${btn.dataset.name}"`, "success");
           loadFiles(state.fbPath);
         } catch (err) {
           toast(err.message, "error");
@@ -927,10 +1141,13 @@
     });
   }
 
-  function uploadFiles(files) {
-    if (!files || files.length === 0) return;
+  function uploadFileItems(items) {
+    if (!items || items.length === 0 || state.fbIsVirtualRoot) return;
     const formData = new FormData();
-    for (const f of files) formData.append("file", f, f.name);
+    for (const item of items) {
+      if (item.relPath) formData.append("rel_path", item.relPath);
+      formData.append("file", item.file, item.file.name);
+    }
 
     const wrap = $("fbProgressWrap");
     const bar = $("fbProgressBar");
@@ -947,7 +1164,7 @@
     xhr.onload = () => {
       wrap.classList.add("hidden");
       if (xhr.status >= 200 && xhr.status < 300) {
-        toast(`Uploaded ${files.length} file${files.length > 1 ? "s" : ""}`, "success");
+        toast(`Uploaded ${items.length} file${items.length > 1 ? "s" : ""}`, "success");
         loadFiles(state.fbPath);
       } else {
         let msg = "Upload failed";
@@ -964,14 +1181,269 @@
     xhr.send(formData);
   }
 
+  async function collectDroppedItems(dataTransfer) {
+    const items = [];
+    if (!dataTransfer) return items;
+    if (dataTransfer.items && dataTransfer.items.length > 0 && typeof dataTransfer.items[0].webkitGetAsEntry === "function") {
+      const readEntry = (entry, prefix) =>
+        new Promise((resolve) => {
+          if (!entry) return resolve();
+          if (entry.isFile) {
+            entry.file(
+              (f) => {
+                items.push({ file: f, relPath: prefix ? `${prefix}/${f.name}` : f.name });
+                resolve();
+              },
+              () => resolve()
+            );
+          } else if (entry.isDirectory) {
+            const reader = entry.createReader();
+            const dirPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+            const readBatch = () => {
+              reader.readEntries(
+                async (entries) => {
+                  if (!entries || entries.length === 0) return resolve();
+                  for (const child of entries) await readEntry(child, dirPrefix);
+                  readBatch();
+                },
+                () => resolve()
+              );
+            };
+            readBatch();
+          } else {
+            resolve();
+          }
+        });
+      const entries = [];
+      for (const it of dataTransfer.items) {
+        if (it.kind === "file") entries.push(it.webkitGetAsEntry());
+      }
+      for (const e of entries) await readEntry(e, "");
+      return items;
+    }
+    for (const f of dataTransfer.files || []) {
+      items.push({ file: f, relPath: f.webkitRelativePath || f.name });
+    }
+    return items;
+  }
+
+  // Share Links Management
+  function openCreateLinkModal(relPath) {
+    state.creatingLinkPath = relPath;
+    $("linkTargetPath").textContent = relPath;
+    $("linkPasswordInput").value = "";
+    $("linkMaxDownloads").value = "0";
+    $("linkExpiresSelect").value = "24";
+    $("linkFormStep").classList.remove("hidden");
+    $("linkResultStep").classList.add("hidden");
+    $("btnConfirmCreateLink").classList.remove("hidden");
+    $("modalCreateLink").classList.remove("hidden");
+  }
+
+  async function loadShareLinks() {
+    try {
+      const data = await api("/api/shares");
+      const links = data.links || [];
+      state.shareLinkCount = links.length;
+      $("linksCountPill").textContent = `(${links.length})`;
+      const tbody = $("linksTableBody");
+      if (links.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5" class="empty-state">No temporary share links yet. Click <strong>Share</strong> on any file or folder to create one.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = links
+        .map(
+          (l) => `
+        <tr>
+          <td>
+            <div><strong>${l.is_dir ? "📁" : "📄"} ${esc(l.label)}</strong></div>
+            <div class="mono small muted">${esc(l.path)}</div>
+          </td>
+          <td class="small">
+            ${
+              l.expired
+                ? '<span class="badge badge-err">Expired</span>'
+                : l.expires_at
+                ? esc(formatDate(l.expires_at))
+                : '<span class="muted">Never</span>'
+            }
+          </td>
+          <td class="small">${l.download_count} / ${l.max_downloads > 0 ? l.max_downloads : "∞"}</td>
+          <td class="small">${l.has_password ? '<span class="badge badge-info">🔒 Password</span>' : '<span class="muted">Open</span>'}</td>
+          <td style="text-align:right;">
+            <div class="row-actions">
+              <button type="button" class="btn btn-sm btn-primary" data-copy-link="${esc(l.url)}">Copy URL</button>
+              <button type="button" class="btn btn-sm" data-qr-link="${esc(l.url)}">QR</button>
+              <button type="button" class="btn btn-sm btn-danger" data-revoke-link="${esc(l.token)}">Revoke</button>
+            </div>
+          </td>
+        </tr>`
+        )
+        .join("");
+
+      tbody.querySelectorAll("[data-copy-link]").forEach((btn) => {
+        btn.addEventListener("click", () => copyText(btn.dataset.copyLink, "Share link copied"));
+      });
+      tbody.querySelectorAll("[data-qr-link]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $("linkFormStep").classList.add("hidden");
+          $("linkResultStep").classList.remove("hidden");
+          $("btnConfirmCreateLink").classList.add("hidden");
+          $("createdLinkUrl").textContent = btn.dataset.qrLink;
+          $("btnOpenCreatedLink").href = btn.dataset.qrLink;
+          $("createdLinkQR").innerHTML = window.EasyQR.renderSVG(btn.dataset.qrLink, 160);
+          $("modalCreateLink").classList.remove("hidden");
+        });
+      });
+      tbody.querySelectorAll("[data-revoke-link]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          if (!confirm("Revoke this share link immediately?")) return;
+          try {
+            await api(`/api/shares/${encodeURIComponent(btn.dataset.revokeLink)}`, { method: "DELETE" });
+            toast("Share link revoked", "success");
+            loadShareLinks();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        });
+      });
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  // Recycle Bin (Trash) Management
+  async function loadTrash() {
+    try {
+      const data = await api("/api/trash");
+      const items = data.items || [];
+      state.trashCount = items.length;
+      $("trashCountPill").textContent = `(${items.length})`;
+      $("trashSummaryText").textContent =
+        items.length > 0
+          ? `${items.length} item${items.length === 1 ? "" : "s"} in Recycle Bin (${formatBytes(data.total_size)} total).`
+          : "Deleted files from WebDAV and the Web Browser are held safely here until you restore or permanently delete them.";
+      const tbody = $("trashTableBody");
+      if (items.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="5" class="empty-state">Recycle Bin is empty.</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = items
+        .map(
+          (it) => `
+        <tr>
+          <td><strong>${it.is_dir ? "📁" : "📄"} ${esc(it.name)}</strong></td>
+          <td class="mono small muted">${esc(it.original_rel)}</td>
+          <td class="small muted">${formatBytes(it.size)}</td>
+          <td class="small muted">${formatDate(it.deleted_at)} · ${esc(it.deleted_by)}</td>
+          <td style="text-align:right;">
+            <div class="row-actions">
+              <button type="button" class="btn btn-sm btn-primary" data-restore-trash="${esc(it.id)}">Restore</button>
+              <button type="button" class="btn btn-sm btn-danger" data-purge-trash="${esc(it.id)}" data-name="${esc(it.name)}">Delete Forever</button>
+            </div>
+          </td>
+        </tr>`
+        )
+        .join("");
+
+      tbody.querySelectorAll("[data-restore-trash]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await api("/api/trash/restore", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: btn.dataset.restoreTrash }),
+            });
+            toast("Restored from Recycle Bin!", "success");
+            loadTrash();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        });
+      });
+
+      tbody.querySelectorAll("[data-purge-trash]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          if (!confirm(`Permanently delete "${btn.dataset.name}"? This cannot be undone.`)) return;
+          try {
+            await api("/api/trash/delete", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: btn.dataset.purgeTrash }),
+            });
+            toast("Permanently deleted", "success");
+            loadTrash();
+          } catch (err) {
+            toast(err.message, "error");
+          }
+        });
+      });
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  // Rate Limit Security Status
+  async function loadRateLimitStatus() {
+    try {
+      const data = await api("/api/security/ratelimit");
+      const blocked = data.blocked || [];
+      const box = $("blockedIPsBox");
+      if (blocked.length === 0) {
+        box.textContent = "No blocked IPs right now.";
+      } else {
+        box.innerHTML = blocked
+          .map(
+            (b) =>
+              `<div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">` +
+              `<span class="mono">${esc(b.ip)} (${b.failures} failed · ${b.retry_after_sec}s left)</span>` +
+              `<button type="button" class="btn btn-sm" data-unblock-ip="${esc(b.ip)}">Unlock</button></div>`
+          )
+          .join("");
+        box.querySelectorAll("[data-unblock-ip]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await api("/api/security/ratelimit/clear", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ ip: btn.dataset.unblockIp }),
+            });
+            toast(`Unlocked ${btn.dataset.unblockIp}`, "success");
+            loadRateLimitStatus();
+          });
+        });
+      }
+    } catch {}
+  }
+
   async function openPreview(entry, downloadBase) {
-    const rawUrl = `${downloadBase}?path=${encodeURIComponent(entry.path)}`;
+    state.galleryItems = filteredFbEntries().filter((e) => !e.is_dir);
+    state.galleryIdx = state.galleryItems.findIndex((e) => e.path === entry.path);
+    renderPreviewAt(state.galleryIdx, downloadBase);
+    $("modalPreview").classList.remove("hidden");
+  }
+
+  async function renderPreviewAt(idx, downloadBase) {
+    if (idx < 0 || idx >= state.galleryItems.length) return;
+    state.galleryIdx = idx;
+    const entry = state.galleryItems[idx];
+
+    const nav = $("previewNav");
+    if (state.galleryItems.length > 1) {
+      nav.classList.remove("hidden");
+      $("previewCounter").textContent = `${idx + 1} / ${state.galleryItems.length}`;
+      $("btnPreviewPrev").disabled = idx === 0;
+      $("btnPreviewNext").disabled = idx === state.galleryItems.length - 1;
+    } else {
+      nav.classList.add("hidden");
+    }
+
+    const base = downloadBase || "/api/files/download";
+    const rawUrl = `${base}?path=${encodeURIComponent(entry.path)}`;
     const dlUrl = `${rawUrl}&dl=1`;
     $("previewTitle").textContent = entry.name;
     $("previewDownloadBtn").href = dlUrl;
     const box = $("previewBox");
     box.innerHTML = `<div class="muted" style="padding:24px;">Loading preview…</div>`;
-    $("modalPreview").classList.remove("hidden");
 
     if (entry.preview_kind === "image") {
       box.innerHTML = `<img src="${esc(rawUrl)}" alt="${esc(entry.name)}">`;
@@ -1091,8 +1563,34 @@
     $("btnToggleServer").addEventListener("click", toggleServer);
     $("btnRestartServer").addEventListener("click", restartServer);
 
-    // Step 1: Folder
-    $("btnBrowseFolder").addEventListener("click", () => openFolderPicker($("inputSharedDir").value));
+    // Step 1: Folder(s)
+    $("btnBrowseFolder").addEventListener("click", () => openFolderPicker($("inputSharedDir").value, "primary"));
+    $("btnAddShareMount").addEventListener("click", () => {
+      $("mountModalName").value = "";
+      $("mountModalPath").value = "";
+      $("mountModalReadOnly").checked = false;
+      $("modalShareMount").classList.remove("hidden");
+      setTimeout(() => $("mountModalName").focus(), 40);
+    });
+    $("btnMountModalBrowse").addEventListener("click", () => openFolderPicker($("mountModalPath").value, "mount"));
+    $("btnSaveMountModal").addEventListener("click", async () => {
+      const name = $("mountModalName").value.trim();
+      const dir = $("mountModalPath").value.trim();
+      const ro = $("mountModalReadOnly").checked;
+      if (!name || !dir) return toast("Please enter both a display name and folder path", "error");
+      const current = (state.config && state.config.shares) || [];
+      let next = current.slice();
+      if (next.length === 0 && state.config && state.config.shared_dir) {
+        // Preserve existing primary shared folder as the first mount so users don't lose access to it!
+        const primaryName = state.config.shared_dir.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "Shared";
+        if (primaryName.toLowerCase() !== name.toLowerCase()) {
+          next.push({ name: primaryName, path: state.config.shared_dir, read_only: false });
+        }
+      }
+      next.push({ name, path: dir, read_only: ro });
+      $("modalShareMount").classList.add("hidden");
+      await saveSharesList(next, `Added shared folder /${name}`);
+    });
     $("btnSaveFolder").addEventListener("click", async () => {
       const dir = $("inputSharedDir").value.trim();
       if (!dir) return toast("Please choose a folder path", "error");
@@ -1275,6 +1773,7 @@
             max_upload_mb: maxUpload,
             enable_web_browser: $("chkAdvWebBrowser").checked,
             show_hidden: $("chkAdvShowHidden").checked,
+            trash_enabled: $("chkAdvTrash").checked,
             enable_cors: $("chkAdvCORS").checked,
             auto_start: $("chkAdvAutoStart").checked,
             apply_now: true,
@@ -1325,6 +1824,41 @@
         state.status = data.status;
         renderAll();
         toast(data.restart_error || "TLS settings saved", data.restart_error ? "error" : "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Brute-force rate limiting controls
+    $("btnSaveRateLimit").addEventListener("click", async () => {
+      try {
+        const data = await api("/api/config", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            rate_limit_enabled: $("chkAdvRateLimit").checked,
+            rate_limit_max_attempts: parseInt($("advRateMax").value, 10) || 10,
+            rate_limit_window_min: parseInt($("advRateWindow").value, 10) || 5,
+            apply_now: false,
+          }),
+        });
+        state.config = data.config;
+        renderAll();
+        loadRateLimitStatus();
+        toast("Brute-force protection settings saved", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("btnClearBlockedIPs").addEventListener("click", async () => {
+      try {
+        await api("/api/security/ratelimit/clear", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ip: "" }),
+        });
+        toast("Cleared all blocked IPs", "success");
+        loadRateLimitStatus();
       } catch (err) {
         toast(err.message, "error");
       }
@@ -1447,8 +1981,16 @@
       }
     });
     $("btnPickerSelect").addEventListener("click", async () => {
-      $("inputSharedDir").value = state.pickerPath;
       $("modalFolderPicker").classList.add("hidden");
+      if (state.pickerTarget === "mount") {
+        $("mountModalPath").value = state.pickerPath;
+        if (!$("mountModalName").value.trim()) {
+          const base = state.pickerPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "Shared";
+          $("mountModalName").value = base;
+        }
+        return;
+      }
+      $("inputSharedDir").value = state.pickerPath;
       try {
         const data = await api("/api/config", {
           method: "PUT",
@@ -1464,12 +2006,24 @@
       }
     });
 
+    // Files sub-tabs (Files, Share Links, Recycle Bin)
+    document.querySelectorAll("[data-subtab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchFilesSubTab(btn.dataset.subtab));
+    });
+
     // File Browser controls
+    $("btnFbViewList").addEventListener("click", () => setFbViewMode("list"));
+    $("btnFbViewGrid").addEventListener("click", () => setFbViewMode("grid"));
     $("fbSearch").addEventListener("input", renderFileTable);
     $("btnFbRefresh").addEventListener("click", () => loadFiles(state.fbPath));
     $("btnFbUpload").addEventListener("click", () => $("fbFileInput").click());
+    $("btnFbUploadFolder").addEventListener("click", () => $("fbFolderInput").click());
     $("fbFileInput").addEventListener("change", (e) => {
-      uploadFiles(e.target.files);
+      uploadFileItems(Array.from(e.target.files || []).map((f) => ({ file: f, relPath: f.name })));
+      e.target.value = "";
+    });
+    $("fbFolderInput").addEventListener("change", (e) => {
+      uploadFileItems(Array.from(e.target.files || []).map((f) => ({ file: f, relPath: f.webkitRelativePath || f.name })));
       e.target.value = "";
     });
     $("btnFbNewFolder").addEventListener("click", async () => {
@@ -1488,6 +2042,41 @@
       }
     });
 
+    $("fbSelectAll").addEventListener("change", (e) => {
+      state.fbSelected.clear();
+      if (e.target.checked) {
+        for (const item of filteredFbEntries()) state.fbSelected.add(item.path);
+      }
+      renderFileTable();
+      updateFbBulkBar();
+    });
+    $("btnFbBulkZip").addEventListener("click", () => triggerAdminZip(Array.from(state.fbSelected)));
+    $("btnFbBulkClear").addEventListener("click", () => {
+      state.fbSelected.clear();
+      $("fbSelectAll").checked = false;
+      renderFileTable();
+      updateFbBulkBar();
+    });
+    $("btnFbBulkDelete").addEventListener("click", async () => {
+      const paths = Array.from(state.fbSelected);
+      if (paths.length === 0) return;
+      const useTrash = state.config && state.config.trash_enabled;
+      if (!confirm(`${useTrash ? "Move" : "Permanently delete"} ${paths.length} selected item(s)?`)) return;
+      try {
+        const data = await api("/api/files/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paths }),
+        });
+        state.trashCount = data.trash_count ?? state.trashCount;
+        $("trashCountPill").textContent = `(${state.trashCount})`;
+        toast(data.trashed ? `Moved ${paths.length} item(s) to Recycle Bin` : `Deleted ${paths.length} item(s)`, "success");
+        loadFiles(state.fbPath);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
     const dz = $("fbDropzone");
     dz.addEventListener("click", () => $("fbFileInput").click());
     dz.addEventListener("dragover", (e) => {
@@ -1495,11 +2084,62 @@
       dz.classList.add("dragover");
     });
     dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
-    dz.addEventListener("drop", (e) => {
+    dz.addEventListener("drop", async (e) => {
       e.preventDefault();
       dz.classList.remove("dragover");
-      if (e.dataTransfer && e.dataTransfer.files) uploadFiles(e.dataTransfer.files);
+      const items = await collectDroppedItems(e.dataTransfer);
+      uploadFileItems(items);
     });
+
+    // Share Links modal & view controls
+    $("btnRefreshLinks").addEventListener("click", loadShareLinks);
+    $("btnConfirmCreateLink").addEventListener("click", async () => {
+      try {
+        const data = await api("/api/shares", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            path: state.creatingLinkPath,
+            expires_in_hours: parseInt($("linkExpiresSelect").value, 10) || 0,
+            max_downloads: parseInt($("linkMaxDownloads").value, 10) || 0,
+            password: $("linkPasswordInput").value,
+          }),
+        });
+        $("linkFormStep").classList.add("hidden");
+        $("linkResultStep").classList.remove("hidden");
+        $("btnConfirmCreateLink").classList.add("hidden");
+        $("createdLinkUrl").textContent = data.url;
+        $("btnOpenCreatedLink").href = data.url;
+        $("createdLinkQR").innerHTML = window.EasyQR.renderSVG(data.url, 160);
+        state.shareLinkCount++;
+        $("linksCountPill").textContent = `(${state.shareLinkCount})`;
+        toast("Temporary share link created!", "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+    $("btnCopyCreatedLink").addEventListener("click", () => {
+      copyText($("createdLinkUrl").textContent, "Share link copied");
+    });
+
+    // Trash controls
+    $("btnRefreshTrash").addEventListener("click", loadTrash);
+    $("btnEmptyTrash").addEventListener("click", async () => {
+      if (!confirm("Permanently empty the Recycle Bin? All trashed items will be lost forever.")) return;
+      try {
+        await api("/api/trash/empty", { method: "POST" });
+        state.trashCount = 0;
+        $("trashCountPill").textContent = "(0)";
+        toast("Recycle Bin emptied", "success");
+        loadTrash();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // Preview gallery keyboard & button nav
+    $("btnPreviewPrev").addEventListener("click", () => renderPreviewAt(state.galleryIdx - 1, "/api/files/download"));
+    $("btnPreviewNext").addEventListener("click", () => renderPreviewAt(state.galleryIdx + 1, "/api/files/download"));
 
     // Logs controls
     $("logFilter").addEventListener("input", renderLogs);
@@ -1526,6 +2166,9 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         document.querySelectorAll(".modal-backdrop").forEach((bg) => bg.classList.add("hidden"));
+      } else if (!$("modalPreview").classList.contains("hidden")) {
+        if (e.key === "ArrowLeft") renderPreviewAt(state.galleryIdx - 1, "/api/files/download");
+        if (e.key === "ArrowRight") renderPreviewAt(state.galleryIdx + 1, "/api/files/download");
       }
     });
   }
@@ -1533,6 +2176,7 @@
   async function init() {
     initTheme();
     wireEvents();
+    setFbViewMode(state.fbViewMode);
     await refreshStatus();
     if (state.config && state.config.ui_mode) {
       applyMode(state.config.ui_mode, false);
