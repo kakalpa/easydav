@@ -29,12 +29,15 @@ jobs:
           cache: true
 
       - name: Run go vet
+        shell: bash
         run: go vet ./...
 
       - name: Run unit & integration tests
+        shell: bash
         run: go test -race -v -coverprofile=coverage.out ./...
 
       - name: Print coverage summary
+        shell: bash
         run: go tool cover -func=coverage.out
 
       - name: Verify native single-binary build
