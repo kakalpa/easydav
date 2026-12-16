@@ -25,6 +25,7 @@ import (
 	"easydav/internal/filesvc"
 	"easydav/internal/netinfo"
 	"easydav/internal/ratelimit"
+	"easydav/internal/security"
 	"easydav/internal/sharelinks"
 	"easydav/internal/trash"
 )
@@ -84,6 +85,8 @@ type Manager struct {
 	trashMgr     *trash.Manager
 	linkStore    *sharelinks.Store
 	limiter      *ratelimit.Limiter
+	ipFilter     *security.IPFilter
+	bwLimiter    *security.ByteLimiter
 	running      bool
 	startedAt    time.Time
 	lastError    string
@@ -183,6 +186,14 @@ func (m *Manager) Start(cfg *config.Config) error {
 			Certificates: []tls.Certificate{cert},
 		}
 	}
+
+	ipFilter, err := security.NewIPFilter(snap.IPAllowlist, snap.IPDenylist)
+	if err != nil {
+		m.lastError = fmt.Sprintf("invalid IP access rule: %v", err)
+		return err
+	}
+	m.ipFilter = ipFilter
+	m.bwLimiter = security.NewByteLimiter(snap.BandwidthLimitKBps)
 
 	if m.limiter != nil {
 		m.limiter.Configure(snap.RateLimitEnabled, snap.RateLimitMaxAttempts, time.Duration(snap.RateLimitWindowMin)*time.Minute)
@@ -441,6 +452,19 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 		sr := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		clientIP := clientIPFromReq(r)
 
+		// Baseline security headers.
+		sr.Header().Set("X-Content-Type-Options", "nosniff")
+		sr.Header().Set("Referrer-Policy", "no-referrer")
+
+		// Enforce IP allowlist / denylist before authentication or file access.
+		if m.ipFilter != nil {
+			if allowed, reason := m.ipFilter.Allowed(clientIP); !allowed {
+				http.Error(sr, "Access denied ("+reason+")", http.StatusForbidden)
+				m.logRequest(start, r, sr, "ip-blocked", "webdav")
+				return
+			}
+		}
+
 		// Optional CORS support for browser-based external WebDAV clients.
 		if cfg.EnableCORS {
 			sr.Header().Set("Access-Control-Allow-Origin", "*")
@@ -455,6 +479,16 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 
 		// Always announce WebDAV capabilities for Finder & Windows Explorer.
 		sr.Header().Set("MS-Author-Via", "DAV")
+
+		// Public Local Root CA certificate download (public cert only, never private key).
+		if r.URL.Path == "/_ui/ca.crt" && cfg.TLSCACertFile != "" {
+			if _, err := os.Stat(cfg.TLSCACertFile); err == nil {
+				sr.Header().Set("Content-Type", "application/x-x509-ca-cert")
+				sr.Header().Set("Content-Disposition", `attachment; filename="EasyDAV-Root-CA.crt"`)
+				http.ServeFile(sr, r, cfg.TLSCACertFile)
+				return
+			}
+		}
 
 		// Static assets for the shared web file browser & public share pages.
 		if strings.HasPrefix(r.URL.Path, "/_ui/assets/") {
@@ -510,15 +544,21 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 			username = user.Username
 		}
 
-		// Resolve per-user MountSet & read-only status.
+		// Resolve per-user MountSet, effective permission, and quota.
 		subPath := "/"
-		readOnly := cfg.ReadOnly
-		if authedUser != nil {
-			if authedUser.ReadOnly {
-				readOnly = true
-			}
-			subPath = authedUser.SubPath
+		perm := config.PermReadWrite
+		if cfg.ReadOnly {
+			perm = config.PermReadOnly
 		}
+		var quotaMB int64
+		if authedUser != nil {
+			perm = authedUser.EffectivePermission(cfg.ReadOnly)
+			subPath = authedUser.SubPath
+			quotaMB = authedUser.QuotaMB
+		}
+		readOnly := perm == config.PermReadOnly
+		uploadOnly := perm == config.PermUploadOnly
+
 		ms, err := filesvc.NewMountSet(cfg, subPath)
 		if err != nil {
 			http.Error(sr, "Invalid user folder scope", http.StatusForbidden)
@@ -528,7 +568,7 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 
 		// Shared Web File Browser API endpoints.
 		if cfg.EnableWebBrowser && strings.HasPrefix(r.URL.Path, "/_ui/api/") {
-			m.handleShareAPI(sr, r, cfg, ms, username, readOnly)
+			m.handleShareAPI(sr, r, cfg, ms, username, perm, quotaMB)
 			m.logRequest(start, r, sr, username, "browser")
 			return
 		}
@@ -550,35 +590,88 @@ func (m *Manager) buildHandler(cfg *config.Config) http.Handler {
 			return
 		}
 
-		// Enforce upload size limit on PUT.
-		if r.Method == http.MethodPut && cfg.MaxUploadMB > 0 {
-			r.Body = http.MaxBytesReader(sr, r.Body, cfg.MaxUploadMB*1024*1024)
-		}
-
 		handlerPrefix := ""
 		if isPrefixMatch {
 			handlerPrefix = prefix
 		}
 
+		// Enforce Upload-Only ("Drop Box") mode on WebDAV methods: allow uploading new files & MKCOL,
+		// block browsing (PROPFIND), downloading (GET/HEAD), deleting, moving, and overwriting existing files.
+		if uploadOnly {
+			switch r.Method {
+			case http.MethodOptions, "MKCOL", "LOCK", "UNLOCK":
+				// Permitted for Drop Box clients.
+			case http.MethodPut:
+				rel := strings.TrimPrefix(r.URL.Path, handlerPrefix)
+				if abs, _, _, rErr := ms.Resolve(rel); rErr == nil {
+					if _, sErr := os.Stat(abs); sErr == nil {
+						http.Error(sr, "Drop Box mode does not allow overwriting existing files", http.StatusForbidden)
+						m.logRequest(start, r, sr, username, "webdav")
+						return
+					}
+				}
+			default:
+				http.Error(sr, "This account is Upload-Only (Drop Box) — browsing, downloading, and deleting are disabled", http.StatusForbidden)
+				m.logRequest(start, r, sr, username, "webdav")
+				return
+			}
+		}
+
+		// Enforce upload size limit & per-user disk quota on PUT.
+		if r.Method == http.MethodPut {
+			var limitBytes int64
+			if cfg.MaxUploadMB > 0 {
+				limitBytes = cfg.MaxUploadMB * 1024 * 1024
+			}
+			if quotaMB > 0 {
+				quotaBytes := quotaMB * 1024 * 1024
+				used := security.DirUsageBytes(ms.RootDirs()...)
+				remaining := quotaBytes - used
+				if remaining <= 0 || (r.ContentLength > 0 && r.ContentLength > remaining) {
+					http.Error(sr, fmt.Sprintf("Storage quota exceeded (%d MB limit)", quotaMB), http.StatusInsufficientStorage)
+					m.logRequest(start, r, sr, username, "webdav")
+					return
+				}
+				if limitBytes == 0 || remaining < limitBytes {
+					limitBytes = remaining
+				}
+			}
+			if limitBytes > 0 {
+				r.Body = http.MaxBytesReader(sr, r.Body, limitBytes)
+			}
+			if m.bwLimiter != nil {
+				r.Body = security.NewThrottledReadCloser(r.Context(), r.Body, m.bwLimiter)
+			}
+		}
+
 		if r.Method == http.MethodOptions {
 			sr.Header().Set("DAV", "1, 2")
-			if readOnly {
+			switch perm {
+			case config.PermReadOnly:
 				sr.Header().Set("Allow", "OPTIONS, GET, HEAD, PROPFIND")
-			} else {
+			case config.PermUploadOnly:
+				sr.Header().Set("Allow", "OPTIONS, PUT, MKCOL, LOCK, UNLOCK")
+			default:
 				sr.Header().Set("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK")
 			}
 		}
 
 		m.mu.RLock()
 		trashMgr := m.trashMgr
+		bwLimiter := m.bwLimiter
 		m.mu.RUnlock()
+
+		var davWriter http.ResponseWriter = sr
+		if r.Method == http.MethodGet && bwLimiter != nil {
+			davWriter = security.NewThrottledResponseWriter(r.Context(), sr, bwLimiter)
+		}
 
 		davHandler := &webdav.Handler{
 			Prefix:     handlerPrefix,
 			FileSystem: newMountWebDAVFS(ms, cfg.ShowHidden, trashMgr, cfg.TrashEnabled, username),
 			LockSystem: m.lockSystem,
 		}
-		davHandler.ServeHTTP(sr, r)
+		davHandler.ServeHTTP(davWriter, r)
 		m.logRequest(start, r, sr, username, "webdav")
 	})
 }
@@ -658,13 +751,23 @@ func (m *Manager) serveShareAsset(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *config.Config, ms *filesvc.MountSet, username string, readOnly bool) {
+func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *config.Config, ms *filesvc.MountSet, username, perm string, quotaMB int64) {
+	readOnly := perm == config.PermReadOnly
+	uploadOnly := perm == config.PermUploadOnly
 	action := strings.TrimPrefix(r.URL.Path, "/_ui/api/")
 	switch action {
 	case "info":
+		var usedBytes int64
+		if quotaMB > 0 {
+			usedBytes = security.DirUsageBytes(ms.RootDirs()...)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"user":          username,
+			"permission":    perm,
 			"read_only":     readOnly,
+			"upload_only":   uploadOnly,
+			"quota_mb":      quotaMB,
+			"used_bytes":    usedBytes,
 			"auth_enabled":  cfg.AuthEnabled,
 			"trash_enabled": cfg.TrashEnabled,
 			"is_multi":      ms.IsMulti(),
@@ -673,6 +776,16 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 		})
 
 	case "list":
+		if uploadOnly {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"path":            "/",
+				"entries":         []filesvc.Entry{},
+				"read_only":       false,
+				"upload_only":     true,
+				"is_virtual_root": ms.IsMulti(),
+			})
+			return
+		}
 		rel := r.URL.Query().Get("path")
 		entries, err := ms.List(rel, cfg.ShowHidden)
 		if err != nil {
@@ -688,6 +801,10 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 		})
 
 	case "download":
+		if uploadOnly {
+			http.Error(w, "Downloads are disabled in Upload-Only (Drop Box) mode", http.StatusForbidden)
+			return
+		}
 		rel := r.URL.Query().Get("path")
 		full, info, err := ms.ResolveFile(rel, cfg.ShowHidden)
 		if err != nil || info.IsDir() {
@@ -697,9 +814,14 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 		if r.URL.Query().Get("dl") == "1" {
 			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", info.Name()))
 		}
-		http.ServeFile(w, r, full)
+		dst := security.NewThrottledResponseWriter(r.Context(), w, m.bwLimiter)
+		http.ServeFile(dst, r, full)
 
 	case "zip":
+		if uploadOnly {
+			writeJSONError(w, http.StatusForbidden, "Downloads are disabled in Upload-Only (Drop Box) mode")
+			return
+		}
 		var paths []string
 		if r.Method == http.MethodPost {
 			var req struct {
@@ -730,7 +852,8 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 		}
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", zipName))
-		_ = ms.StreamZIP(w, paths, cfg.ShowHidden)
+		dst := security.NewThrottledResponseWriter(r.Context(), w, m.bwLimiter)
+		_ = ms.StreamZIP(dst, paths, cfg.ShowHidden)
 
 	case "upload":
 		if r.Method != http.MethodPost {
@@ -744,7 +867,22 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 		var maxBytes int64
 		if cfg.MaxUploadMB > 0 {
 			maxBytes = cfg.MaxUploadMB * 1024 * 1024
+		}
+		var quotaRemaining int64 = -1
+		if quotaMB > 0 {
+			quotaBytes := quotaMB * 1024 * 1024
+			used := security.DirUsageBytes(ms.RootDirs()...)
+			quotaRemaining = quotaBytes - used
+			if quotaRemaining <= 0 {
+				writeJSONError(w, http.StatusInsufficientStorage, fmt.Sprintf("Storage quota exceeded (%d MB limit)", quotaMB))
+				return
+			}
+		}
+		if maxBytes > 0 {
 			r.Body = http.MaxBytesReader(w, r.Body, maxBytes+10*1024*1024)
+		}
+		if m.bwLimiter != nil {
+			r.Body = security.NewThrottledReadCloser(r.Context(), r.Body, m.bwLimiter)
 		}
 		mr, err := r.MultipartReader()
 		if err != nil {
@@ -752,6 +890,15 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 			return
 		}
 		dirRel := r.URL.Query().Get("path")
+		if uploadOnly && ms.IsMulti() && filesvc.CleanRel(dirRel) == "/" {
+			// In multi-mount Drop Box mode, route root uploads to the first writable mount.
+			for _, mnt := range ms.Mounts() {
+				if !mnt.ReadOnly {
+					dirRel = "/" + mnt.Name
+					break
+				}
+			}
+		}
 		var uploaded []string
 		var pendingRelPath string
 		for {
@@ -778,17 +925,43 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 				targetName = pendingRelPath
 				pendingRelPath = ""
 			}
-			_, err = ms.SaveUpload(dirRel, targetName, part, maxBytes)
+			if uploadOnly {
+				// Prevent overwriting existing files in Drop Box mode by assigning a unique filename.
+				targetName = ms.UniqueUploadRelPath(dirRel, targetName)
+			}
+			fileMax := maxBytes
+			if quotaRemaining >= 0 {
+				if quotaRemaining == 0 {
+					_ = part.Close()
+					writeJSONError(w, http.StatusInsufficientStorage, fmt.Sprintf("Storage quota exceeded (%d MB limit)", quotaMB))
+					return
+				}
+				if fileMax == 0 || quotaRemaining < fileMax {
+					fileMax = quotaRemaining
+				}
+			}
+			written, err := ms.SaveUpload(dirRel, targetName, part, fileMax)
 			_ = part.Close()
 			if err != nil {
 				status := http.StatusBadRequest
 				if errors.Is(err, filesvc.ErrTooLarge) {
-					status = http.StatusRequestEntityTooLarge
+					if quotaRemaining >= 0 && fileMax == quotaRemaining {
+						status = http.StatusInsufficientStorage
+						err = fmt.Errorf("storage quota exceeded (%d MB limit)", quotaMB)
+					} else {
+						status = http.StatusRequestEntityTooLarge
+					}
 				} else if errors.Is(err, filesvc.ErrReadOnly) {
 					status = http.StatusForbidden
 				}
 				writeJSONError(w, status, err.Error())
 				return
+			}
+			if quotaRemaining >= 0 {
+				quotaRemaining -= written
+				if quotaRemaining < 0 {
+					quotaRemaining = 0
+				}
 			}
 			uploaded = append(uploaded, targetName)
 		}
@@ -823,8 +996,8 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 			writeJSONError(w, http.StatusMethodNotAllowed, "POST required")
 			return
 		}
-		if readOnly {
-			writeJSONError(w, http.StatusForbidden, "This share is read-only")
+		if readOnly || uploadOnly {
+			writeJSONError(w, http.StatusForbidden, "Rename is not permitted for this account")
 			return
 		}
 		var req struct {
@@ -847,8 +1020,8 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 			writeJSONError(w, http.StatusMethodNotAllowed, "POST or DELETE required")
 			return
 		}
-		if readOnly {
-			writeJSONError(w, http.StatusForbidden, "This share is read-only")
+		if readOnly || uploadOnly {
+			writeJSONError(w, http.StatusForbidden, "Delete is not permitted for this account")
 			return
 		}
 		var req struct {

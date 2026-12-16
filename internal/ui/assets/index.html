@@ -263,12 +263,13 @@
                     <tr>
                       <th>Username</th>
                       <th>Permission</th>
+                      <th>Quota</th>
                       <th>Folder Scope</th>
                       <th style="text-align: right;">Actions</th>
                     </tr>
                   </thead>
                   <tbody id="usersTableBody">
-                    <tr><td colspan="4" class="muted" style="text-align:center;">No user accounts yet.</td></tr>
+                    <tr><td colspan="5" class="muted" style="text-align:center;">No user accounts yet.</td></tr>
                   </tbody>
                 </table>
               </div>
@@ -592,10 +593,46 @@
             </div>
 
             <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px;">
-              <button type="button" class="btn" id="btnGenTLS">Generate Self-Signed Certificate</button>
+              <button type="button" class="btn" id="btnGenTLS">Generate Trusted Local CA + Cert</button>
+              <a class="btn hidden" id="btnDownloadCA" href="/api/tls/ca.crt" download="EasyDAV-Root-CA.crt">Download Root CA (.crt)</a>
               <button type="button" class="btn btn-primary" id="btnSaveTLS">Save TLS Settings</button>
             </div>
-            <div class="field-hint">One-click self-signed certificates automatically include <code>localhost</code> and your current LAN IP addresses.</div>
+            <div class="field-hint">Generates a reusable local Root CA + server cert for <code>localhost</code> and your LAN IPs. Install <code>EasyDAV-Root-CA.crt</code> once on client devices to eliminate browser &amp; Windows Explorer HTTPS warnings.</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">IP Access Control &amp; Bandwidth</h2>
+                <p class="card-desc">Restrict which IPs/subnets can connect and optionally throttle transfer speed.</p>
+              </div>
+              <button type="button" class="btn btn-sm" id="btnPresetLANOnly" title="Fill allowlist with standard private LAN subnets">LAN Only Preset</button>
+            </div>
+            <div class="field">
+              <label class="field-label" for="advIPAllowlist">
+                IP Allowlist (optional)
+                <span class="help-tip" title="Leave empty to allow all IPs. Enter one IP or CIDR per line (e.g. 192.168.1.0/24).">?</span>
+              </label>
+              <textarea class="input input-mono" id="advIPAllowlist" rows="2" placeholder="Leave blank to allow all, or e.g. 192.168.1.0/24"></textarea>
+            </div>
+            <div class="field">
+              <label class="field-label" for="advIPDenylist">
+                IP Denylist (always blocked)
+                <span class="help-tip" title="Blocked IPs or CIDRs are denied with HTTP 403 even if matched by the allowlist.">?</span>
+              </label>
+              <textarea class="input input-mono" id="advIPDenylist" rows="2" placeholder="e.g. 192.168.1.99"></textarea>
+            </div>
+            <div class="field">
+              <label class="field-label" for="advBandwidthLimit">
+                Bandwidth Limit (KB/s)
+                <span class="help-tip" title="Caps upload and download speed in KB/s (e.g. 5000 = ~5 MB/s). Set to 0 for unlimited.">?</span>
+              </label>
+              <input type="number" class="input input-mono" id="advBandwidthLimit" min="0" value="0">
+              <div class="field-hint">Set to <code>0</code> for unlimited transfer speed.</div>
+            </div>
+            <div style="display: flex; justify-content: flex-end; margin-top: 8px;">
+              <button type="button" class="btn btn-sm btn-primary" id="btnSaveAccessControl">Save &amp; Apply Rules</button>
+            </div>
           </div>
 
           <div class="card">
@@ -804,16 +841,24 @@
           </label>
           <input type="text" class="input input-mono" id="userModalSubPath" value="/" placeholder="/">
         </div>
-        <div class="toggle-row" style="border: none; padding-bottom: 0;">
-          <div>
-            <div class="toggle-label">Read-Only Account</div>
-            <div class="toggle-sub">User can download files but cannot modify or upload.</div>
+        <div class="grid-2">
+          <div class="field">
+            <label class="field-label" for="userModalPermission">Permission Level</label>
+            <select class="select" id="userModalPermission">
+              <option value="readwrite">Read &amp; Write (Full)</option>
+              <option value="readonly">Read-Only (View &amp; Download)</option>
+              <option value="uploadonly">Drop Box (Upload-Only)</option>
+            </select>
           </div>
-          <label class="switch">
-            <input type="checkbox" id="userModalReadOnly">
-            <span class="slider"></span>
-          </label>
+          <div class="field">
+            <label class="field-label" for="userModalQuota">
+              Storage Quota (MB)
+              <span class="help-tip" title="Maximum storage allowed inside this user's folder scope. Set 0 for unlimited.">?</span>
+            </label>
+            <input type="number" class="input input-mono" id="userModalQuota" min="0" value="0">
+          </div>
         </div>
+        <div class="field-hint">Drop Box accounts can upload files safely without seeing, downloading, overwriting, or deleting existing files.</div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn" data-close="modalUser">Cancel</button>

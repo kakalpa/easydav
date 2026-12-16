@@ -332,11 +332,23 @@
     $("advRateBadge").textContent = cfg.rate_limit_enabled ? "Active" : "Disabled";
     $("advRateBadge").className = "badge " + (cfg.rate_limit_enabled ? "badge-ok" : "badge-neutral");
 
-    // TLS settings
+    // TLS & Local CA settings
     $("chkAdvTLS").checked = !!cfg.tls_enabled;
     if (document.activeElement !== $("advCertFile")) $("advCertFile").value = cfg.tls_cert_file || "";
     if (document.activeElement !== $("advKeyFile")) $("advKeyFile").value = cfg.tls_key_file || "";
+    $("btnDownloadCA").classList.toggle("hidden", !cfg.tls_ca_cert_file);
     $("httpsNote").style.display = cfg.tls_enabled ? "block" : "none";
+
+    // IP Access Control & Bandwidth Throttling
+    if (document.activeElement !== $("advIPAllowlist")) {
+      $("advIPAllowlist").value = (cfg.ip_allowlist || []).join("\n");
+    }
+    if (document.activeElement !== $("advIPDenylist")) {
+      $("advIPDenylist").value = (cfg.ip_denylist || []).join("\n");
+    }
+    if (document.activeElement !== $("advBandwidthLimit")) {
+      $("advBandwidthLimit").value = cfg.bandwidth_limit_kbps || 0;
+    }
 
     // URLs & QR
     $("davUrlText").textContent = st.urls.primary_dav;
@@ -629,15 +641,22 @@
     const tbody = $("usersTableBody");
     const users = (state.config && state.config.users) || [];
     if (users.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="4" class="muted" style="text-align:center;">No user accounts configured yet. Click "+ Add User" to create one.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;">No user accounts configured yet. Click "+ Add User" to create one.</td></tr>`;
       return;
     }
+    const permBadge = (u) => {
+      const p = u.permission || (u.read_only ? "readonly" : "readwrite");
+      if (p === "uploadonly") return '<span class="badge badge-info">📥 Drop Box</span>';
+      if (p === "readonly") return '<span class="badge badge-warn">Read-Only</span>';
+      return '<span class="badge badge-ok">Read &amp; Write</span>';
+    };
     tbody.innerHTML = users
       .map(
         (u) => `
       <tr>
         <td><strong>${esc(u.username)}</strong></td>
-        <td>${u.read_only ? '<span class="badge badge-warn">Read-Only</span>' : '<span class="badge badge-ok">Read &amp; Write</span>'}</td>
+        <td>${permBadge(u)}</td>
+        <td class="small muted">${u.quota_mb > 0 ? `${u.quota_mb} MB` : "Unlimited"}</td>
         <td class="mono small">${esc(u.sub_path || "/")}</td>
         <td style="text-align:right;">
           <div class="row-actions">
@@ -913,7 +932,9 @@
       ? "Leave password blank to keep current password."
       : "Password will be securely hashed with bcrypt.";
     $("userModalSubPath").value = existing ? existing.sub_path || "/" : "/";
-    $("userModalReadOnly").checked = existing ? !!existing.read_only : false;
+    const perm = existing ? existing.permission || (existing.read_only ? "readonly" : "readwrite") : "readwrite";
+    $("userModalPermission").value = perm;
+    $("userModalQuota").value = existing ? existing.quota_mb || 0 : 0;
     $("modalUser").classList.remove("hidden");
     setTimeout(() => (existing ? $("userModalPass") : $("userModalName")).focus(), 40);
   }
@@ -1736,6 +1757,8 @@
       inp.type = "text";
     });
     $("btnSaveUserModal").addEventListener("click", async () => {
+      const perm = $("userModalPermission").value;
+      const quotaMB = parseInt($("userModalQuota").value, 10) || 0;
       try {
         const data = await api("/api/users", {
           method: "POST",
@@ -1743,7 +1766,9 @@
           body: JSON.stringify({
             username: $("userModalName").value.trim(),
             password: $("userModalPass").value,
-            read_only: $("userModalReadOnly").checked,
+            permission: perm,
+            read_only: perm === "readonly",
+            quota_mb: quotaMB,
             sub_path: $("userModalSubPath").value.trim() || "/",
             apply_now: true,
           }),
@@ -1824,6 +1849,46 @@
         state.status = data.status;
         renderAll();
         toast(data.restart_error || "TLS settings saved", data.restart_error ? "error" : "success");
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+
+    // IP Access Control & Bandwidth Throttling
+    const parseRuleLines = (raw) =>
+      String(raw || "")
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+    $("btnPresetLANOnly").addEventListener("click", () => {
+      $("advIPAllowlist").value = [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "::1/128",
+        "fc00::/7",
+      ].join("\n");
+      toast("Filled private LAN subnets — click Save & Apply Rules to activate");
+    });
+
+    $("btnSaveAccessControl").addEventListener("click", async () => {
+      try {
+        const data = await api("/api/config", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ip_allowlist: parseRuleLines($("advIPAllowlist").value),
+            ip_denylist: parseRuleLines($("advIPDenylist").value),
+            bandwidth_limit_kbps: parseInt($("advBandwidthLimit").value, 10) || 0,
+            apply_now: true,
+          }),
+        });
+        state.config = data.config;
+        state.status = data.status;
+        renderAll();
+        toast(data.restart_error || "IP access & bandwidth rules saved!", data.restart_error ? "error" : "success");
       } catch (err) {
         toast(err.message, "error");
       }

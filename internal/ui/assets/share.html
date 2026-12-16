@@ -24,6 +24,7 @@
       </div>
 
       <div class="topbar-controls">
+        <span class="badge badge-neutral hidden" id="shareQuotaBadge"></span>
         <span class="badge badge-info" id="shareRoleBadge">Loading…</span>
         <button type="button" class="btn btn-icon btn-ghost" id="btnTheme" title="Toggle theme" aria-label="Toggle theme">
           <span id="themeIcon">🌙</span>
@@ -49,6 +50,10 @@
           <input type="file" id="shareFileInput" multiple class="hidden">
           <input type="file" id="shareFolderInput" webkitdirectory directory multiple class="hidden">
         </div>
+      </div>
+
+      <div class="callout callout-info hidden" id="dropBoxBanner" style="margin-top: 0; margin-bottom: 14px;">
+        <strong>📥 Drop Box (Upload-Only) Mode:</strong> You can upload files or folders here. Existing files remain private and cannot be viewed, downloaded, or overwritten.
       </div>
 
       <div class="dropzone write-only" id="shareDropzone">
@@ -85,6 +90,10 @@
       </div>
 
       <div class="file-grid hidden" id="shareGridWrap"></div>
+      <div class="hidden" id="dropBoxLogWrap" style="margin-top: 12px;">
+        <div class="field-label">Uploaded in this session</div>
+        <ul id="dropBoxUploadedList" class="guide-steps"></ul>
+      </div>
     </div>
   </main>
 

@@ -496,3 +496,109 @@ func TestMultiMountTrashShareLinksZIPAndRateLimit(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+func TestSecurityIPFilterDropBoxQuotaAndCAEndpoint(t *testing.T) {
+	root := t.TempDir()
+	sharedDir := filepath.Join(root, "shared")
+	_ = os.MkdirAll(sharedDir, 0o755)
+	_ = os.WriteFile(filepath.Join(sharedDir, "existing.txt"), []byte("private-file"), 0o644)
+
+	caCert := filepath.Join(root, "ca.crt")
+	caKey := filepath.Join(root, "ca-key.pem")
+	srvCert := filepath.Join(root, "srv.pem")
+	srvKey := filepath.Join(root, "srv-key.pem")
+	if err := tlsgen.GenerateLocalCAAndServerCert(caCert, caKey, srvCert, srvKey); err != nil {
+		t.Fatal(err)
+	}
+
+	assets, err := ui.Assets()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dropHash, _ := config.HashPassword("drop123")
+	quotaHash, _ := config.HashPassword("quota123")
+
+	port := getFreePort(t)
+	cfg := config.Default()
+	cfg.SharedDir = sharedDir
+	cfg.Host = "127.0.0.1"
+	cfg.Port = port
+	cfg.AuthEnabled = true
+	cfg.TLSCACertFile = caCert
+	cfg.IPAllowlist = []string{"127.0.0.1"}
+	cfg.Users = []config.User{
+		{Username: "dropbox", PasswordHash: dropHash, Permission: config.PermUploadOnly, SubPath: "/"},
+		{Username: "limited", PasswordHash: quotaHash, Permission: config.PermReadWrite, QuotaMB: 1, SubPath: "/"},
+	}
+
+	mgr := davserver.NewManager(assets)
+	if err := mgr.Start(cfg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer mgr.Stop()
+
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	client := &http.Client{}
+
+	// 1. Public CA cert download works
+	resp, err := client.Get(base + "/_ui/ca.crt")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /_ui/ca.crt failed: err=%v status=%v", err, resp)
+	}
+	caBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(caBytes), "BEGIN CERTIFICATE") {
+		t.Fatal("expected PEM certificate from /_ui/ca.crt")
+	}
+
+	// 2. Drop Box (Upload-Only) user can upload new file, cannot read/list/delete/overwrite
+	req, _ := http.NewRequest(http.MethodPut, base+"/dav/submission.txt", strings.NewReader("student-work"))
+	req.SetBasicAuth("dropbox", "drop123")
+	resp, err = client.Do(req)
+	if err != nil || (resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent) {
+		t.Fatalf("dropbox PUT new file failed: err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+
+	// Overwriting existing file blocked -> 403
+	req, _ = http.NewRequest(http.MethodPut, base+"/dav/existing.txt", strings.NewReader("overwrite"))
+	req.SetBasicAuth("dropbox", "drop123")
+	resp, _ = client.Do(req)
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 overwriting existing file in Drop Box mode, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// GET & PROPFIND & DELETE blocked -> 403
+	for _, m := range []string{http.MethodGet, "PROPFIND", http.MethodDelete} {
+		req, _ = http.NewRequest(m, base+"/dav/existing.txt", nil)
+		req.SetBasicAuth("dropbox", "drop123")
+		resp, _ = client.Do(req)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for Drop Box %s, got %d", m, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+
+	// 3. Per-user 1 MB disk quota rejects >1 MB PUT with 507 Insufficient Storage
+	bigPayload := bytes.Repeat([]byte("A"), 2*1024*1024)
+	req, _ = http.NewRequest(http.MethodPut, base+"/dav/too-big.bin", bytes.NewReader(bigPayload))
+	req.SetBasicAuth("limited", "quota123")
+	resp, err = client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 Insufficient Storage for quota exceeded, got err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+
+	// 4. Restart with 127.0.0.1 in IPDenylist -> 403 Forbidden immediately
+	cfg.IPDenylist = []string{"127.0.0.1"}
+	if err := mgr.Restart(cfg); err != nil {
+		t.Fatalf("Restart with denylist: %v", err)
+	}
+	resp, err = client.Get(base + "/_ui/ca.crt")
+	if err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when client IP is in denylist, got err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+}

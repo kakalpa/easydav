@@ -453,3 +453,48 @@ func TestAdminUpdateEndpoints(t *testing.T) {
 		t.Fatalf("expected updated binary bytes, got %q", string(got))
 	}
 }
+
+func TestAdminSecurityGuardsAndCADownload(t *testing.T) {
+	ts, _, _ := setupAdminTest(t)
+
+	// 1. Cross-origin CSRF POST rejected with 403
+	csrfReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/server/start", nil)
+	csrfReq.Header.Set("Origin", "https://evil.example")
+	csrfResp, err := http.DefaultClient.Do(csrfReq)
+	if err != nil || csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin POST, got err=%v status=%v", err, csrfResp)
+	}
+	csrfResp.Body.Close()
+
+	// 2. Non-localhost Host header (DNS rebinding) rejected with 403
+	rebindReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/status", nil)
+	rebindReq.Host = "attacker.example:8080"
+	rebindResp, err := http.DefaultClient.Do(rebindReq)
+	if err != nil || rebindResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-localhost Host header, got err=%v status=%v", err, rebindResp)
+	}
+	rebindResp.Body.Close()
+
+	// 3. Invalid IP allowlist CIDR rejected with 400
+	resp, _ := doJSON(t, http.MethodPut, ts.URL+"/api/config", map[string]any{
+		"ip_allowlist": []string{"999.999.999.999"},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid IP allowlist, got %d", resp.StatusCode)
+	}
+
+	// 4. Generate Local Root CA + download /api/tls/ca.crt
+	resp, _ = doJSON(t, http.MethodPost, ts.URL+"/api/tls/generate", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/tls/generate failed: %d", resp.StatusCode)
+	}
+	caResp, err := http.Get(ts.URL + "/api/tls/ca.crt")
+	if err != nil || caResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/tls/ca.crt failed: err=%v status=%v", err, caResp)
+	}
+	caData, _ := io.ReadAll(caResp.Body)
+	caResp.Body.Close()
+	if !strings.Contains(string(caData), "BEGIN CERTIFICATE") {
+		t.Fatal("expected PEM certificate from /api/tls/ca.crt")
+	}
+}

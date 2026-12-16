@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,6 +23,7 @@ import (
 	"easydav/internal/filesvc"
 	"easydav/internal/netinfo"
 	"easydav/internal/ratelimit"
+	"easydav/internal/security"
 	"easydav/internal/service"
 	"easydav/internal/sharelinks"
 	"easydav/internal/tlsgen"
@@ -113,10 +116,38 @@ func (s *Server) SetServiceManager(mgr *service.Manager, uiPort int) {
 	s.mu.Unlock()
 }
 
+func isLoopbackHost(hostport string) bool {
+	if hostport == "" {
+		return true
+	}
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Prevent DNS rebinding or cross-origin attacks against localhost control panel.
+	// Prevent DNS rebinding against localhost Control Panel.
+	if !isLoopbackHost(r.Host) {
+		http.Error(w, "Forbidden host header", http.StatusForbidden)
+		return
+	}
+	// Prevent cross-site CSRF from external web pages on mutating API calls.
+	if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete {
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if u, err := url.Parse(origin); err != nil || !isLoopbackHost(u.Host) {
+				http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
+				return
+			}
+		}
+	}
+
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -149,6 +180,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/security/ratelimit", s.handleRateLimitStatus)
 	s.mux.HandleFunc("/api/security/ratelimit/clear", s.handleRateLimitClear)
 	s.mux.HandleFunc("/api/tls/generate", s.handleTLSGenerate)
+	s.mux.HandleFunc("/api/tls/ca.crt", s.handleTLSCADownload)
 	s.mux.HandleFunc("/api/service/status", s.handleServiceStatus)
 	s.mux.HandleFunc("/api/service/install", s.handleServiceInstall)
 	s.mux.HandleFunc("/api/service/uninstall", s.handleServiceUninstall)
@@ -243,6 +275,9 @@ type configPatch struct {
 	RateLimitEnabled     *bool                `json:"rate_limit_enabled"`
 	RateLimitMaxAttempts *int                 `json:"rate_limit_max_attempts"`
 	RateLimitWindowMin   *int                 `json:"rate_limit_window_min"`
+	IPAllowlist          *[]string            `json:"ip_allowlist"`
+	IPDenylist           *[]string            `json:"ip_denylist"`
+	BandwidthLimitKBps   *int64               `json:"bandwidth_limit_kbps"`
 	TLSEnabled           *bool                `json:"tls_enabled"`
 	TLSCertFile          *string              `json:"tls_cert_file"`
 	TLSKeyFile           *string              `json:"tls_key_file"`
@@ -331,6 +366,30 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if patch.RateLimitWindowMin != nil {
 			next.RateLimitWindowMin = *patch.RateLimitWindowMin
+		}
+		if patch.IPAllowlist != nil {
+			if err := security.ValidateRules(*patch.IPAllowlist); err != nil {
+				s.mu.Unlock()
+				writeErr(w, http.StatusBadRequest, "Invalid IP allowlist rule: "+err.Error())
+				return
+			}
+			next.IPAllowlist = append([]string(nil), (*patch.IPAllowlist)...)
+		}
+		if patch.IPDenylist != nil {
+			if err := security.ValidateRules(*patch.IPDenylist); err != nil {
+				s.mu.Unlock()
+				writeErr(w, http.StatusBadRequest, "Invalid IP denylist rule: "+err.Error())
+				return
+			}
+			next.IPDenylist = append([]string(nil), (*patch.IPDenylist)...)
+		}
+		if patch.BandwidthLimitKBps != nil {
+			if *patch.BandwidthLimitKBps < 0 {
+				s.mu.Unlock()
+				writeErr(w, http.StatusBadRequest, "Bandwidth limit cannot be negative")
+				return
+			}
+			next.BandwidthLimitKBps = *patch.BandwidthLimitKBps
 		}
 		if patch.TLSEnabled != nil {
 			next.TLSEnabled = *patch.TLSEnabled
@@ -522,11 +581,13 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
-		ReadOnly bool   `json:"read_only"`
-		SubPath  string `json:"sub_path"`
-		ApplyNow bool   `json:"apply_now"`
+		Username   string `json:"username"`
+		Password   string `json:"password"`
+		ReadOnly   bool   `json:"read_only"`
+		Permission string `json:"permission"`
+		QuotaMB    int64  `json:"quota_mb"`
+		SubPath    string `json:"sub_path"`
+		ApplyNow   bool   `json:"apply_now"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "Invalid JSON")
@@ -569,10 +630,17 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	perm := config.NormalizePermission(req.Permission, req.ReadOnly)
+	quota := req.QuotaMB
+	if quota < 0 {
+		quota = 0
+	}
 	user := config.User{
 		Username:     uname,
 		PasswordHash: hash,
-		ReadOnly:     req.ReadOnly,
+		ReadOnly:     perm == config.PermReadOnly,
+		Permission:   perm,
+		QuotaMB:      quota,
 		SubPath:      config.NormalizeSubPath(req.SubPath),
 	}
 	if idx >= 0 {
@@ -1185,15 +1253,18 @@ func (s *Server) handleTLSGenerate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	certDir := filepath.Join(filepath.Dir(s.cfgPath), "certs")
+	caCertPath := filepath.Join(certDir, "easydav-ca.crt")
+	caKeyPath := filepath.Join(certDir, "easydav-ca-key.pem")
 	certPath := filepath.Join(certDir, "easydav-cert.pem")
 	keyPath := filepath.Join(certDir, "easydav-key.pem")
-	if err := tlsgen.GenerateSelfSigned(certPath, keyPath); err != nil {
+	if err := tlsgen.GenerateLocalCAAndServerCert(caCertPath, caKeyPath, certPath, keyPath); err != nil {
 		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("Failed to generate certificate: %v", err))
 		return
 	}
 
 	s.mu.Lock()
 	next := s.cfg.Clone()
+	next.TLSCACertFile = caCertPath
 	next.TLSCertFile = certPath
 	next.TLSKeyFile = keyPath
 	next.TLSEnabled = true
@@ -1210,11 +1281,31 @@ func (s *Server) handleTLSGenerate(w http.ResponseWriter, r *http.Request) {
 		_ = s.dav.Restart(snap)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cert_file": certPath,
-		"key_file":  keyPath,
-		"config":    snap.ToPublic(),
-		"status":    s.dav.Status(snap),
+		"ca_cert_file": caCertPath,
+		"cert_file":    certPath,
+		"key_file":     keyPath,
+		"config":       snap.ToPublic(),
+		"status":       s.dav.Status(snap),
 	})
+}
+
+func (s *Server) handleTLSCADownload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "GET required")
+		return
+	}
+	cfg := s.snapshotConfig()
+	if cfg.TLSCACertFile == "" {
+		http.Error(w, "No Local Root CA has been generated yet", http.StatusNotFound)
+		return
+	}
+	if _, err := os.Stat(cfg.TLSCACertFile); err != nil {
+		http.Error(w, "Root CA certificate file not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-x509-ca-cert")
+	w.Header().Set("Content-Disposition", `attachment; filename="EasyDAV-Root-CA.crt"`)
+	http.ServeFile(w, r, cfg.TLSCACertFile)
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -1317,9 +1408,17 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	next.RateLimitEnabled = incoming.RateLimitEnabled
 	next.RateLimitMaxAttempts = incoming.RateLimitMaxAttempts
 	next.RateLimitWindowMin = incoming.RateLimitWindowMin
+	if incoming.IPAllowlist != nil {
+		next.IPAllowlist = append([]string(nil), incoming.IPAllowlist...)
+	}
+	if incoming.IPDenylist != nil {
+		next.IPDenylist = append([]string(nil), incoming.IPDenylist...)
+	}
+	next.BandwidthLimitKBps = incoming.BandwidthLimitKBps
 	next.TLSEnabled = incoming.TLSEnabled
 	next.TLSCertFile = incoming.TLSCertFile
 	next.TLSKeyFile = incoming.TLSKeyFile
+	next.TLSCACertFile = incoming.TLSCACertFile
 	if incoming.UIMode != "" {
 		next.UIMode = incoming.UIMode
 	}

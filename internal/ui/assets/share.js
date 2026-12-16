@@ -5,9 +5,13 @@
     path: "/",
     entries: [],
     readOnly: true,
+    uploadOnly: false,
     dirReadOnly: true,
     isVirtualRoot: false,
     trashEnabled: true,
+    quotaMB: 0,
+    usedBytes: 0,
+    dropBoxUploaded: [],
     user: "guest",
     viewMode: localStorage.getItem("easydav-share-view") || "list",
     selected: new Set(),
@@ -144,18 +148,51 @@
   async function loadInfo() {
     const info = await api("/_ui/api/info");
     state.readOnly = !!info.read_only;
+    state.uploadOnly = !!info.upload_only;
     state.trashEnabled = !!info.trash_enabled;
+    state.quotaMB = info.quota_mb || 0;
+    state.usedBytes = info.used_bytes || 0;
     state.user = info.user || "guest";
     $("shareSubtitle").textContent = info.auth_enabled
       ? `Signed in as ${state.user}`
       : "Open local network share";
     const badge = $("shareRoleBadge");
-    badge.textContent = state.readOnly ? "Read-Only" : "Read & Write";
-    badge.className = "badge " + (state.readOnly ? "badge-warn" : "badge-ok");
+    if (state.uploadOnly) {
+      badge.textContent = "📥 Drop Box (Upload-Only)";
+      badge.className = "badge badge-info";
+    } else if (state.readOnly) {
+      badge.textContent = "Read-Only";
+      badge.className = "badge badge-warn";
+    } else {
+      badge.textContent = "Read & Write";
+      badge.className = "badge badge-ok";
+    }
+    const qBadge = $("shareQuotaBadge");
+    if (state.quotaMB > 0) {
+      qBadge.textContent = `${formatBytes(state.usedBytes)} / ${state.quotaMB} MB`;
+      qBadge.classList.remove("hidden");
+    } else {
+      qBadge.classList.add("hidden");
+    }
+    $("dropBoxBanner").classList.toggle("hidden", !state.uploadOnly);
+    if (state.uploadOnly) {
+      $("shareListWrap").classList.add("hidden");
+      $("shareGridWrap").classList.add("hidden");
+      $("shareSearch").classList.add("hidden");
+      $("btnShareViewList").parentElement.classList.add("hidden");
+      $("btnShareNewFolder").classList.add("hidden");
+      $("shareBreadcrumbs").innerHTML = `<span class="crumb-btn">📥 Drop Box Inbox</span>`;
+    }
     updateWriteControls();
   }
 
   async function loadDir(relPath) {
+    if (state.uploadOnly) {
+      state.dirReadOnly = false;
+      state.isVirtualRoot = false;
+      updateWriteControls();
+      return;
+    }
     try {
       const data = await api(`/_ui/api/list?path=${encodeURIComponent(relPath || "/")}`);
       state.path = data.path || "/";
@@ -356,7 +393,22 @@
       wrap.classList.add("hidden");
       if (xhr.status >= 200 && xhr.status < 300) {
         toast(`Uploaded ${items.length} file${items.length > 1 ? "s" : ""}`, "success");
-        loadDir(state.path);
+        if (state.uploadOnly) {
+          let uploadedNames = items.map((i) => i.relPath || i.file.name);
+          try {
+            const parsed = JSON.parse(xhr.responseText);
+            if (parsed && Array.isArray(parsed.uploaded)) uploadedNames = parsed.uploaded;
+          } catch {}
+          state.dropBoxUploaded.push(...uploadedNames);
+          $("dropBoxLogWrap").classList.remove("hidden");
+          $("dropBoxUploadedList").innerHTML = state.dropBoxUploaded
+            .map((n) => `<li>✅ <code>${esc(n)}</code></li>`)
+            .join("");
+          loadInfo();
+        } else {
+          loadInfo();
+          loadDir(state.path);
+        }
       } else {
         let msg = "Upload failed";
         try {

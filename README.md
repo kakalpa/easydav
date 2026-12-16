@@ -15,9 +15,12 @@
 - **Multiple Shared Folders & Safe Recycle Bin**
   - Mount multiple local folders simultaneously under clean virtual names (e.g. `/Photos`, `/Documents`) with per-folder Read-Only controls.
   - Built-in **Recycle Bin** intercepts deletes from both WebDAV clients and the Web File Browser so files can be restored with one click.
-- **Temporary Share Links & Brute-Force Protection**
-  - Generate expiring, password-protected, or one-time download links (`/s/<token>`) with QR codes for individual files or folders (including folder ZIP downloads).
-  - Per-IP **brute-force rate limiting** automatically returns HTTP `429` after repeated failed logins, with live unblock controls in Advanced Mode.
+- **Comprehensive Security Suite**
+  - **Trusted Local Root CA:** One-click Root CA + CA-signed server TLS certificate generation (`EasyDAV-Root-CA.crt`) for zero-warning HTTPS on browsers and Windows File Explorer.
+  - **IP Allowlist & Denylist:** Restrict access by IP or CIDR subnet (including a 1-click **LAN Only** preset).
+  - **Upload-Only "Drop Box" Accounts:** Let guests submit files without viewing, downloading, overwriting, or deleting existing files.
+  - **Per-User Disk Quotas & Bandwidth Throttling:** Cap per-user storage (returning HTTP `507 Insufficient Storage`) and smoothly throttle upload/download speed in KB/s.
+  - **Brute-Force Rate Limiting & CSRF/DNS-Rebinding Protection:** Per-IP HTTP `429` lockouts, timing-safe unknown-user bcrypt checks, strict localhost Host/Origin guards, and CSP headers on the Control Panel.
 - **Broad WebDAV Compatibility** — Full RFC 4918 WebDAV (`PROPFIND`, `MKCOL`, `PUT`, `DELETE`, `MOVE`, `COPY`, `LOCK`, `UNLOCK`, `OPTIONS`) with `DAV: 1, 2` and `MS-Author-Via: DAV` headers for Windows File Explorer, macOS Finder, Linux GNOME/KDE, rclone, Cyberduck, and mobile WebDAV apps.
 - **Secure by Default** — The Control Panel binds exclusively to `127.0.0.1` so visitors on your network cannot modify server settings or browse outside the shared folder.
 

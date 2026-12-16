@@ -98,6 +98,67 @@ func (ms *MountSet) Mounts() []config.ShareMount {
 	return out
 }
 
+// RootDirs returns all local OS root directories belonging to this MountSet (for quota accounting).
+func (ms *MountSet) RootDirs() []string {
+	if !ms.IsMulti() {
+		return []string{ms.singleRoot}
+	}
+	dirs := make([]string, 0, len(ms.mounts))
+	for _, m := range ms.mounts {
+		dirs = append(dirs, m.Path)
+	}
+	return dirs
+}
+
+// UniqueUploadRelPath returns a collision-free relative file path inside dirRel (used in Drop Box mode).
+func (ms *MountSet) UniqueUploadRelPath(dirRel, relFilePath string) string {
+	norm := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(relFilePath), "\\", "/"), "/")
+	if norm == "" {
+		return relFilePath
+	}
+	cleanedDir := CleanRel(dirRel)
+	candRel := path.Join(cleanedDir, norm)
+	abs, _, _, err := ms.Resolve(candRel)
+	if err != nil {
+		return norm
+	}
+	if _, statErr := os.Stat(abs); errors.Is(statErr, os.ErrNotExist) {
+		return norm
+	}
+	subDir := path.Dir(norm)
+	base := path.Base(norm)
+	ext := path.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	for i := 1; i <= 999; i++ {
+		altBase := stem + " (" + strconvItoa(i) + ")" + ext
+		alt := altBase
+		if subDir != "." && subDir != "" {
+			alt = path.Join(subDir, altBase)
+		}
+		absAlt, _, _, err := ms.Resolve(path.Join(cleanedDir, alt))
+		if err == nil {
+			if _, statErr := os.Stat(absAlt); errors.Is(statErr, os.ErrNotExist) {
+				return alt
+			}
+		}
+	}
+	return norm
+}
+
+func strconvItoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [12]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
 // Resolve maps a virtual path (e.g. "/Photos/a.jpg") to a local OS path and effective read-only state.
 func (ms *MountSet) Resolve(relPath string) (absPath string, readOnly bool, isVirtualRoot bool, err error) {
 	cleaned := CleanRel(relPath)

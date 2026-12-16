@@ -12,12 +12,54 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+// Permission levels for WebDAV user accounts.
+const (
+	PermReadWrite  = "readwrite"
+	PermReadOnly   = "readonly"
+	PermUploadOnly = "uploadonly"
+)
+
+// dummyBcryptHash is compared against when a username does not exist to mitigate timing enumeration.
+var dummyBcryptHash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+
 // User represents a WebDAV user account stored in config.
 type User struct {
 	Username     string `json:"username"`
 	PasswordHash string `json:"password_hash"`
 	ReadOnly     bool   `json:"read_only"`
+	Permission   string `json:"permission"`
+	QuotaMB      int64  `json:"quota_mb"`
 	SubPath      string `json:"sub_path"`
+}
+
+// EffectivePermission returns the normalized permission ("readwrite", "readonly", or "uploadonly"),
+// respecting a global read-only override.
+func (u User) EffectivePermission(globalReadOnly bool) string {
+	if globalReadOnly {
+		return PermReadOnly
+	}
+	p := NormalizePermission(u.Permission, u.ReadOnly)
+	return p
+}
+
+// NormalizePermission normalizes a user permission string with backward compatibility for ReadOnly.
+func NormalizePermission(perm string, readOnly bool) string {
+	switch strings.ToLower(strings.TrimSpace(perm)) {
+	case PermReadOnly, "read-only", "ro":
+		return PermReadOnly
+	case PermUploadOnly, "upload-only", "dropbox", "drop-box":
+		return PermUploadOnly
+	case PermReadWrite, "read-write", "rw":
+		if readOnly {
+			return PermReadOnly
+		}
+		return PermReadWrite
+	default:
+		if readOnly {
+			return PermReadOnly
+		}
+		return PermReadWrite
+	}
 }
 
 // PublicUser is the safe API representation of User without password hashes.
@@ -25,6 +67,8 @@ type PublicUser struct {
 	Username    string `json:"username"`
 	HasPassword bool   `json:"has_password"`
 	ReadOnly    bool   `json:"read_only"`
+	Permission  string `json:"permission"`
+	QuotaMB     int64  `json:"quota_mb"`
 	SubPath     string `json:"sub_path"`
 }
 
@@ -55,9 +99,13 @@ type Config struct {
 	RateLimitEnabled     bool         `json:"rate_limit_enabled"`
 	RateLimitMaxAttempts int          `json:"rate_limit_max_attempts"`
 	RateLimitWindowMin   int          `json:"rate_limit_window_min"`
+	IPAllowlist          []string     `json:"ip_allowlist"`
+	IPDenylist           []string     `json:"ip_denylist"`
+	BandwidthLimitKBps   int64        `json:"bandwidth_limit_kbps"`
 	TLSEnabled           bool         `json:"tls_enabled"`
 	TLSCertFile          string       `json:"tls_cert_file"`
 	TLSKeyFile           string       `json:"tls_key_file"`
+	TLSCACertFile        string       `json:"tls_ca_cert_file"`
 	UIMode               string       `json:"ui_mode"`
 	Users                []User       `json:"users"`
 }
@@ -82,9 +130,13 @@ type PublicConfig struct {
 	RateLimitEnabled     bool         `json:"rate_limit_enabled"`
 	RateLimitMaxAttempts int          `json:"rate_limit_max_attempts"`
 	RateLimitWindowMin   int          `json:"rate_limit_window_min"`
+	IPAllowlist          []string     `json:"ip_allowlist"`
+	IPDenylist           []string     `json:"ip_denylist"`
+	BandwidthLimitKBps   int64        `json:"bandwidth_limit_kbps"`
 	TLSEnabled           bool         `json:"tls_enabled"`
 	TLSCertFile          string       `json:"tls_cert_file"`
 	TLSKeyFile           string       `json:"tls_key_file"`
+	TLSCACertFile        string       `json:"tls_ca_cert_file"`
 	UIMode               string       `json:"ui_mode"`
 	Users                []PublicUser `json:"users"`
 }
@@ -138,6 +190,9 @@ func Default() *Config {
 		RateLimitEnabled:     true,
 		RateLimitMaxAttempts: 10,
 		RateLimitWindowMin:   5,
+		IPAllowlist:          []string{},
+		IPDenylist:           []string{},
+		BandwidthLimitKBps:   0,
 		TLSEnabled:           false,
 		UIMode:               "simple",
 		Users:                []User{},
@@ -167,6 +222,11 @@ func (c *Config) Normalize() {
 	if c.RateLimitWindowMin < 1 {
 		c.RateLimitWindowMin = 5
 	}
+	if c.BandwidthLimitKBps < 0 {
+		c.BandwidthLimitKBps = 0
+	}
+	c.IPAllowlist = cleanStringSlice(c.IPAllowlist)
+	c.IPDenylist = cleanStringSlice(c.IPDenylist)
 	if c.UIMode != "simple" && c.UIMode != "advanced" {
 		c.UIMode = "simple"
 	}
@@ -200,7 +260,29 @@ func (c *Config) Normalize() {
 	for i := range c.Users {
 		c.Users[i].Username = strings.TrimSpace(c.Users[i].Username)
 		c.Users[i].SubPath = NormalizeSubPath(c.Users[i].SubPath)
+		c.Users[i].Permission = NormalizePermission(c.Users[i].Permission, c.Users[i].ReadOnly)
+		c.Users[i].ReadOnly = c.Users[i].Permission == PermReadOnly
+		if c.Users[i].QuotaMB < 0 {
+			c.Users[i].QuotaMB = 0
+		}
 	}
+}
+
+func cleanStringSlice(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := map[string]struct{}{}
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
 
 // NormalizePrefix normalizes a WebDAV URL path prefix (e.g. "/dav" or "/").
@@ -239,15 +321,20 @@ func NormalizeSubPath(p string) string {
 func (c *Config) ToPublic() PublicConfig {
 	users := make([]PublicUser, len(c.Users))
 	for i, u := range c.Users {
+		perm := NormalizePermission(u.Permission, u.ReadOnly)
 		users[i] = PublicUser{
 			Username:    u.Username,
 			HasPassword: u.PasswordHash != "",
-			ReadOnly:    u.ReadOnly,
+			ReadOnly:    perm == PermReadOnly,
+			Permission:  perm,
+			QuotaMB:     u.QuotaMB,
 			SubPath:     NormalizeSubPath(u.SubPath),
 		}
 	}
 	shares := make([]ShareMount, len(c.Shares))
 	copy(shares, c.Shares)
+	allow := append([]string(nil), c.IPAllowlist...)
+	deny := append([]string(nil), c.IPDenylist...)
 	return PublicConfig{
 		SharedDir:            c.SharedDir,
 		Shares:               shares,
@@ -267,9 +354,13 @@ func (c *Config) ToPublic() PublicConfig {
 		RateLimitEnabled:     c.RateLimitEnabled,
 		RateLimitMaxAttempts: c.RateLimitMaxAttempts,
 		RateLimitWindowMin:   c.RateLimitWindowMin,
+		IPAllowlist:          allow,
+		IPDenylist:           deny,
+		BandwidthLimitKBps:   c.BandwidthLimitKBps,
 		TLSEnabled:           c.TLSEnabled,
 		TLSCertFile:          c.TLSCertFile,
 		TLSKeyFile:           c.TLSKeyFile,
+		TLSCACertFile:        c.TLSCACertFile,
 		UIMode:               c.UIMode,
 		Users:                users,
 	}
@@ -282,6 +373,8 @@ func (c *Config) Clone() *Config {
 	copy(cp.Users, c.Users)
 	cp.Shares = make([]ShareMount, len(c.Shares))
 	copy(cp.Shares, c.Shares)
+	cp.IPAllowlist = append([]string(nil), c.IPAllowlist...)
+	cp.IPDenylist = append([]string(nil), c.IPDenylist...)
 	return &cp
 }
 
@@ -305,7 +398,7 @@ func CheckPassword(hash, plain string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(plain)) == nil
 }
 
-// Authenticate verifies username & password against configured users.
+// Authenticate verifies username & password against configured users with timing-safe unknown-user work.
 func (c *Config) Authenticate(username, password string) (*User, bool) {
 	for i := range c.Users {
 		if c.Users[i].Username == username {
@@ -316,6 +409,8 @@ func (c *Config) Authenticate(username, password string) (*User, bool) {
 			return nil, false
 		}
 	}
+	// Run a dummy bcrypt check so attackers cannot distinguish valid vs unknown usernames via latency.
+	_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
 	return nil, false
 }
 
