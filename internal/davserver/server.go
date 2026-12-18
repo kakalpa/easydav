@@ -999,6 +999,75 @@ func (m *Manager) handleShareAPI(w http.ResponseWriter, r *http.Request, cfg *co
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"uploaded": uploaded})
 
+	case "raw":
+		if r.Method != http.MethodPut && r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "PUT or POST required")
+			return
+		}
+		if readOnly {
+			writeJSONError(w, http.StatusForbidden, "This share is read-only")
+			return
+		}
+		dirRel := r.URL.Query().Get("path")
+		targetName := strings.TrimSpace(r.URL.Query().Get("name"))
+		if targetName == "" {
+			writeJSONError(w, http.StatusBadRequest, "Missing file name")
+			return
+		}
+		if uploadOnly && ms.IsMulti() && filesvc.CleanRel(dirRel) == "/" {
+			for _, mnt := range ms.Mounts() {
+				if !mnt.ReadOnly {
+					dirRel = "/" + mnt.Name
+					break
+				}
+			}
+		}
+		if uploadOnly {
+			targetName = ms.UniqueUploadRelPath(dirRel, targetName)
+		}
+		var maxBytes int64
+		if cfg.MaxUploadMB > 0 {
+			maxBytes = cfg.MaxUploadMB * 1024 * 1024
+			if r.ContentLength > maxBytes {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, filesvc.ErrTooLarge.Error())
+				return
+			}
+		}
+		var quotaRemaining int64 = -1
+		if quotaMB > 0 {
+			quotaBytes := quotaMB * 1024 * 1024
+			used := security.DirUsageBytes(ms.RootDirs()...)
+			quotaRemaining = quotaBytes - used
+			if quotaRemaining <= 0 || (r.ContentLength > 0 && r.ContentLength > quotaRemaining) {
+				writeJSONError(w, http.StatusInsufficientStorage, fmt.Sprintf("Storage quota exceeded (%d MB limit)", quotaMB))
+				return
+			}
+			if maxBytes == 0 || quotaRemaining < maxBytes {
+				maxBytes = quotaRemaining
+			}
+		}
+		body := io.Reader(r.Body)
+		if m.bwLimiter != nil {
+			body = security.NewThrottledReadCloser(r.Context(), r.Body, m.bwLimiter)
+		}
+		written, err := ms.SaveUpload(dirRel, targetName, body, maxBytes)
+		if err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, filesvc.ErrTooLarge) {
+				if quotaRemaining >= 0 && maxBytes == quotaRemaining {
+					status = http.StatusInsufficientStorage
+					err = fmt.Errorf("storage quota exceeded (%d MB limit)", quotaMB)
+				} else {
+					status = http.StatusRequestEntityTooLarge
+				}
+			} else if errors.Is(err, filesvc.ErrReadOnly) {
+				status = http.StatusForbidden
+			}
+			writeJSONError(w, status, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"uploaded": []string{targetName}, "bytes": written})
+
 	case "mkdir":
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "POST required")

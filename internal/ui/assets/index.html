@@ -360,6 +360,10 @@
 
         <div class="dropzone" id="fbDropzone">
           <strong>Drag &amp; drop files or entire folders here</strong> to add them to your shared folder, or click to choose files.
+          <div class="hidden" id="fbUploadStatusRow" style="margin-top: 8px; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px;">
+            <span id="fbUploadStatusText">Uploading…</span>
+            <button type="button" class="btn btn-sm btn-danger" id="btnFbCancelUpload">Cancel</button>
+          </div>
           <div class="progress-bar-wrap hidden" id="fbProgressWrap">
             <div class="progress-bar" id="fbProgressBar"></div>
           </div>

@@ -271,6 +271,17 @@ func TestAdminFileOperationsAndFSBrowse(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("files/delete failed: %d", resp.StatusCode)
 	}
+
+	// Raw streaming PUT upload (zero multipart overhead, supports nested folder paths)
+	rawReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/files/raw?path=/reports&name=4k/clip.bin", bytes.NewReader(bytes.Repeat([]byte("V"), 256*1024)))
+	rawResp, err := http.DefaultClient.Do(rawReq)
+	if err != nil || rawResp.StatusCode != http.StatusOK {
+		t.Fatalf("files/raw PUT failed: err=%v status=%v", err, rawResp)
+	}
+	rawResp.Body.Close()
+	if st, err := os.Stat(filepath.Join(sharedDir, "reports", "4k", "clip.bin")); err != nil || st.Size() != 256*1024 {
+		t.Fatalf("expected 256KB uploaded file, err=%v st=%v", err, st)
+	}
 }
 
 func TestAdminTLSGenerateAndConfigExportImport(t *testing.T) {

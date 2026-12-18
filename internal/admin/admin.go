@@ -222,6 +222,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/files/download", s.handleFilesDownload)
 	s.mux.HandleFunc("/api/files/zip", s.handleFilesZIP)
 	s.mux.HandleFunc("/api/files/upload", s.handleFilesUpload)
+	s.mux.HandleFunc("/api/files/raw", s.handleFilesRawUpload)
 	s.mux.HandleFunc("/api/files/mkdir", s.handleFilesMkdir)
 	s.mux.HandleFunc("/api/files/rename", s.handleFilesRename)
 	s.mux.HandleFunc("/api/files/delete", s.handleFilesDelete)
@@ -1023,6 +1024,44 @@ func (s *Server) handleFilesUpload(w http.ResponseWriter, r *http.Request) {
 		uploaded = append(uploaded, targetName)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"uploaded": uploaded})
+}
+
+// handleFilesRawUpload streams a single file directly from r.Body via PUT/POST with zero multipart boundary overhead.
+func (s *Server) handleFilesRawUpload(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPut && r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "PUT or POST required")
+		return
+	}
+	cfg := s.snapshotConfig()
+	ms, err := s.controlMountSet(cfg)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	dirRel := r.URL.Query().Get("path")
+	relName := strings.TrimSpace(r.URL.Query().Get("name"))
+	if relName == "" {
+		writeErr(w, http.StatusBadRequest, "Missing file name")
+		return
+	}
+	var maxBytes int64
+	if cfg.MaxUploadMB > 0 {
+		maxBytes = cfg.MaxUploadMB * 1024 * 1024
+		if r.ContentLength > maxBytes {
+			writeErr(w, http.StatusRequestEntityTooLarge, filesvc.ErrTooLarge.Error())
+			return
+		}
+	}
+	written, err := ms.SaveUpload(dirRel, relName, r.Body, maxBytes)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, filesvc.ErrTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeErr(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"uploaded": relName, "bytes": written})
 }
 
 func (s *Server) handleFilesMkdir(w http.ResponseWriter, r *http.Request) {

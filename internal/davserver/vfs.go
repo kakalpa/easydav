@@ -1,6 +1,7 @@
 package davserver
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"io/fs"
@@ -78,6 +79,13 @@ func (f *mountWebDAVFS) OpenFile(_ context.Context, name string, flag int, perm 
 	file, err := os.OpenFile(abs, flag, perm)
 	if err != nil {
 		return nil, err
+	}
+	if isWrite && flag&os.O_RDWR == 0 {
+		// Pure write-only WebDAV PUT: buffer disk writes in 4 MB sequential chunks.
+		return &bufferedWriteOSFile{
+			File: file,
+			bw:   bufio.NewWriterSize(file, 4*1024*1024),
+		}, nil
 	}
 	return &filteredOSFile{File: file, showHidden: f.showHidden}, nil
 }
@@ -163,6 +171,46 @@ func (f *mountWebDAVFS) openVirtualRoot() webdav.File {
 type filteredOSFile struct {
 	*os.File
 	showHidden bool
+}
+
+// bufferedWriteOSFile wraps a write-only WebDAV PUT file with a 4 MB sequential buffer
+// and pooled FastCopy ReaderFrom so multi-GB WebDAV uploads saturate LAN bandwidth.
+type bufferedWriteOSFile struct {
+	*os.File
+	bw *bufio.Writer
+}
+
+func (bf *bufferedWriteOSFile) Write(p []byte) (int, error) {
+	return bf.bw.Write(p)
+}
+
+func (bf *bufferedWriteOSFile) ReadFrom(r io.Reader) (int64, error) {
+	return filesvc.FastCopy(bf.bw, r)
+}
+
+func (bf *bufferedWriteOSFile) Seek(offset int64, whence int) (int64, error) {
+	if err := bf.bw.Flush(); err != nil {
+		return 0, err
+	}
+	return bf.File.Seek(offset, whence)
+}
+
+func (bf *bufferedWriteOSFile) Stat() (os.FileInfo, error) {
+	_ = bf.bw.Flush()
+	fi, err := bf.File.Stat()
+	if err != nil {
+		return nil, err
+	}
+	return typedFileInfo{FileInfo: fi}, nil
+}
+
+func (bf *bufferedWriteOSFile) Close() error {
+	flushErr := bf.bw.Flush()
+	closeErr := bf.File.Close()
+	if flushErr != nil {
+		return flushErr
+	}
+	return closeErr
 }
 
 func (ff *filteredOSFile) Stat() (os.FileInfo, error) {

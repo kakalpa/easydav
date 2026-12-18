@@ -379,60 +379,159 @@
     });
   }
 
-  // Upload files or nested folders ({ file, relPath })
-  function uploadItems(items) {
-    if (!items || items.length === 0 || state.readOnly || state.dirReadOnly || state.isVirtualRoot) return;
-    const fd = new FormData();
-    for (const item of items) {
-      if (item.relPath) {
-        fd.append("rel_path", item.relPath);
-      }
-      fd.append("file", item.file, item.file.name);
-    }
+  let activeShareUploadAbort = null;
 
+  function formatETA(sec) {
+    if (!isFinite(sec) || sec <= 0) return "—";
+    sec = Math.round(sec);
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+
+  // Raw binary streaming PUT upload (zero multipart framing overhead) with live speed & ETA
+  async function uploadItems(items) {
+    if (!items || items.length === 0 || state.readOnly || state.dirReadOnly || state.isVirtualRoot) return;
+    const totalBytes = items.reduce((sum, it) => sum + (it.file ? it.file.size : 0), 0);
     const wrap = $("shareProgressWrap");
     const bar = $("shareProgressBar");
+    const statusRow = $("shareUploadStatusRow");
+    const statusText = $("shareUploadStatusText");
+
     wrap.classList.remove("hidden");
+    statusRow.classList.remove("hidden");
     bar.style.width = "0%";
 
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", `/_ui/api/upload?path=${encodeURIComponent(state.path)}`);
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) bar.style.width = Math.round((ev.loaded / ev.total) * 100) + "%";
-    };
-    xhr.onload = () => {
-      wrap.classList.add("hidden");
-      if (xhr.status >= 200 && xhr.status < 300) {
-        toast(`Uploaded ${items.length} file${items.length > 1 ? "s" : ""}`, "success");
-        if (state.uploadOnly) {
-          let uploadedNames = items.map((i) => i.relPath || i.file.name);
-          try {
-            const parsed = JSON.parse(xhr.responseText);
-            if (parsed && Array.isArray(parsed.uploaded)) uploadedNames = parsed.uploaded;
-          } catch {}
-          state.dropBoxUploaded.push(...uploadedNames);
-          $("dropBoxLogWrap").classList.remove("hidden");
-          $("dropBoxUploadedList").innerHTML = state.dropBoxUploaded
-            .map((n) => `<li>✅ <code>${esc(n)}</code></li>`)
-            .join("");
-          loadInfo();
-        } else {
-          loadInfo();
-          loadDir(state.path);
-        }
-      } else {
-        let msg = "Upload failed";
-        try {
-          msg = JSON.parse(xhr.responseText).error || msg;
-        } catch {}
-        toast(msg, "error");
+    let cancelled = false;
+    const activeXHRs = new Set();
+    activeShareUploadAbort = () => {
+      cancelled = true;
+      for (const x of activeXHRs) {
+        try { x.abort(); } catch {}
       }
     };
-    xhr.onerror = () => {
-      wrap.classList.add("hidden");
-      toast("Network error while uploading", "error");
+
+    const startTime = performance.now();
+    const inFlightLoaded = new Map();
+    let completedBytes = 0;
+    let completedCount = 0;
+    let failedMsg = "";
+    const uploadedNames = [];
+
+    const updateProgress = (label) => {
+      let inflight = 0;
+      for (const v of inFlightLoaded.values()) inflight += v;
+      const done = Math.min(totalBytes, completedBytes + inflight);
+      const pct = totalBytes > 0 ? Math.round((done / totalBytes) * 100) : Math.round((completedCount / items.length) * 100);
+      bar.style.width = pct + "%";
+      const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
+      const bps = done / elapsedSec;
+      const speedStr = formatBytes(bps) + "/s";
+      const etaStr = bps > 0 && totalBytes > done ? formatETA((totalBytes - done) / bps) : "0s";
+      statusText.textContent = `${label} (${completedCount}/${items.length}) · ${pct}% · ${speedStr} · ETA ${etaStr}`;
     };
-    xhr.send(fd);
+
+    const sendOne = (item) =>
+      new Promise((resolve) => {
+        if (cancelled) return resolve();
+        const relName = item.relPath || item.file.name;
+        const xhr = new XMLHttpRequest();
+        activeXHRs.add(xhr);
+        xhr.open(
+          "PUT",
+          `/_ui/api/raw?path=${encodeURIComponent(state.path)}&name=${encodeURIComponent(relName)}`
+        );
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.upload.onprogress = (ev) => {
+          inFlightLoaded.set(xhr, ev.loaded);
+          updateProgress(`Uploading ${item.file.name}`);
+        };
+        xhr.onload = () => {
+          activeXHRs.delete(xhr);
+          inFlightLoaded.delete(xhr);
+          if (xhr.status >= 200 && xhr.status < 300) {
+            completedBytes += item.file.size;
+            completedCount++;
+            try {
+              const parsed = JSON.parse(xhr.responseText);
+              if (parsed && Array.isArray(parsed.uploaded)) uploadedNames.push(...parsed.uploaded);
+              else uploadedNames.push(relName);
+            } catch {
+              uploadedNames.push(relName);
+            }
+            updateProgress(`Uploaded ${item.file.name}`);
+          } else if (!cancelled) {
+            try {
+              failedMsg = JSON.parse(xhr.responseText).error || `Upload failed (${xhr.status})`;
+            } catch {
+              failedMsg = `Upload failed (${xhr.status})`;
+            }
+          }
+          resolve();
+        };
+        xhr.onerror = () => {
+          activeXHRs.delete(xhr);
+          inFlightLoaded.delete(xhr);
+          if (!cancelled) failedMsg = "Network error while uploading";
+          resolve();
+        };
+        xhr.onabort = () => {
+          activeXHRs.delete(xhr);
+          inFlightLoaded.delete(xhr);
+          resolve();
+        };
+        xhr.send(item.file);
+      });
+
+    const large = items.filter((it) => it.file.size >= 32 * 1024 * 1024);
+    const small = items.filter((it) => it.file.size < 32 * 1024 * 1024);
+
+    for (const it of large) {
+      if (cancelled || failedMsg) break;
+      await sendOne(it);
+    }
+
+    if (small.length > 0 && !cancelled && !failedMsg) {
+      let idx = 0;
+      const workers = Array.from({ length: Math.min(3, small.length) }, async () => {
+        while (idx < small.length && !cancelled && !failedMsg) {
+          const next = small[idx++];
+          await sendOne(next);
+        }
+      });
+      await Promise.all(workers);
+    }
+
+    activeShareUploadAbort = null;
+    wrap.classList.add("hidden");
+    statusRow.classList.add("hidden");
+
+    if (cancelled) {
+      toast("Upload cancelled");
+    } else if (failedMsg) {
+      toast(failedMsg, "error");
+    } else {
+      const elapsedSec = Math.max(0.1, (performance.now() - startTime) / 1000);
+      const avgSpeed = formatBytes(totalBytes / elapsedSec) + "/s";
+      toast(`Uploaded ${completedCount} file${completedCount > 1 ? "s" : ""} (${avgSpeed})`, "success");
+    }
+
+    if (state.uploadOnly) {
+      if (uploadedNames.length > 0) {
+        state.dropBoxUploaded.push(...uploadedNames);
+        $("dropBoxLogWrap").classList.remove("hidden");
+        $("dropBoxUploadedList").innerHTML = state.dropBoxUploaded
+          .map((n) => `<li>✅ <code>${esc(n)}</code></li>`)
+          .join("");
+      }
+      loadInfo();
+    } else {
+      loadInfo();
+      loadDir(state.path);
+    }
   }
 
   async function collectDroppedItems(dataTransfer) {
@@ -604,7 +703,14 @@
     });
 
     const dz = $("shareDropzone");
-    dz.addEventListener("click", () => $("shareFileInput").click());
+    dz.addEventListener("click", (e) => {
+      if (e.target && e.target.id === "btnShareCancelUpload") return;
+      $("shareFileInput").click();
+    });
+    $("btnShareCancelUpload").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (activeShareUploadAbort) activeShareUploadAbort();
+    });
     dz.addEventListener("dragover", (e) => {
       e.preventDefault();
       dz.classList.add("dragover");

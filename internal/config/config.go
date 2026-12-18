@@ -183,7 +183,7 @@ func Default() *Config {
 		TrashEnabled:         true,
 		EnableWebBrowser:     true,
 		EnableCORS:           false,
-		MaxUploadMB:          512,
+		MaxUploadMB:          0,
 		AutoStart:            false,
 		CheckUpdates:         true,
 		AutoUpdate:           false,

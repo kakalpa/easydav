@@ -2,6 +2,7 @@ package filesvc
 
 import (
 	"archive/zip"
+	"bufio"
 	"errors"
 	"io"
 	"os"
@@ -9,11 +10,28 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"easydav/internal/config"
 	"easydav/internal/trash"
 )
+
+const uploadBufSize = 4 * 1024 * 1024 // 4 MB sequential write buffer for high-speed 4K/multi-GB uploads
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, uploadBufSize)
+		return &b
+	},
+}
+
+// FastCopy streams from src to dst using a pooled 4 MB buffer to minimize syscalls and GC overhead.
+func FastCopy(dst io.Writer, src io.Reader) (int64, error) {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+	return io.CopyBuffer(dst, src, *bufPtr)
+}
 
 var (
 	ErrReadOnly      = errors.New("this folder is read-only")
@@ -414,22 +432,28 @@ func (ms *MountSet) SaveUpload(dirRel, relFilePath string, r io.Reader, maxBytes
 		return 0, err
 	}
 
+	bw := bufio.NewWriterSize(f, uploadBufSize)
 	var written int64
 	var copyErr error
 	if maxBytes > 0 {
 		lr := io.LimitReader(r, maxBytes+1)
-		written, copyErr = io.Copy(f, lr)
+		written, copyErr = FastCopy(bw, lr)
 		if copyErr == nil && written > maxBytes {
 			copyErr = ErrTooLarge
 		}
 	} else {
-		written, copyErr = io.Copy(f, r)
+		written, copyErr = FastCopy(bw, r)
 	}
+	flushErr := bw.Flush()
 	closeErr := f.Close()
 
 	if copyErr != nil {
 		_ = os.Remove(tmpPath)
 		return 0, copyErr
+	}
+	if flushErr != nil {
+		_ = os.Remove(tmpPath)
+		return 0, flushErr
 	}
 	if closeErr != nil {
 		_ = os.Remove(tmpPath)

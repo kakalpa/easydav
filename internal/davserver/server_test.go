@@ -362,6 +362,17 @@ func TestSharedBrowserAPICORSAndLogSubscription(t *testing.T) {
 	}
 	resp.Body.Close()
 
+	// Raw streaming PUT upload on /_ui/api/raw
+	rawReq, _ := http.NewRequest(http.MethodPut, base+"/_ui/api/raw?path=/inbox&name=movie.mkv", bytes.NewReader(bytes.Repeat([]byte("M"), 128*1024)))
+	resp, err = client.Do(rawReq)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("_ui/api/raw PUT failed: err=%v status=%v", err, resp)
+	}
+	resp.Body.Close()
+	if st, err := os.Stat(filepath.Join(sharedDir, "inbox", "movie.mkv")); err != nil || st.Size() != 128*1024 {
+		t.Fatalf("expected 128KB raw uploaded movie, err=%v st=%v", err, st)
+	}
+
 	mgr.ClearLogs()
 	if len(mgr.Logs()) != 0 {
 		t.Fatalf("expected 0 logs after ClearLogs, got %d", len(mgr.Logs()))
