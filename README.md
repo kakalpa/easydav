@@ -49,10 +49,13 @@ Run the binary for your platform:
 
 EasyDAV starts the local Control Panel (default `http://127.0.0.1:8080`, automatically picking a free port if busy) and opens your default web browser.
 
-### Optional CLI Flags (Power Users)
+### Optional CLI Flags (Power Users & Headless Servers)
 
 ```text
---ui-port <int>     Local Control Panel port (default 8080, bound to 127.0.0.1)
+--ui-host <addr>    Bind address for Control Panel UI (default 127.0.0.1; use 0.0.0.0 on headless servers)
+--ui-port <int>     Port for Control Panel UI (default 8080)
+--ui-user <name>    Control Panel Basic Auth username (default admin)
+--ui-password <pw>  Optional Control Panel password (or set EASYDAV_UI_PASSWORD env var)
 --dir <path>        Override shared folder path
 --port <int>        Override WebDAV server port (default 8081)
 --host <addr>       Override bind address (default 0.0.0.0)

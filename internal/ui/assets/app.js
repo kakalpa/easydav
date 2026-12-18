@@ -1700,7 +1700,8 @@
         toast("Press Start Sharing first to open the Web File Browser", "error");
         return;
       }
-      window.open(state.status.urls.local_browser, "_blank", "noopener");
+      const isLocal = window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost";
+      window.open(isLocal ? state.status.urls.local_browser : state.status.urls.primary_browser, "_blank", "noopener");
     });
 
     document.querySelectorAll("[data-qr]").forEach((btn) => {

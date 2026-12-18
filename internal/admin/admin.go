@@ -43,7 +43,10 @@ type Server struct {
 	linkStore   *sharelinks.Store
 	limiter     *ratelimit.Limiter
 	restartHook func()
+	uiHost      string
 	uiPort      int
+	uiUser      string
+	uiPassHash  string
 	uiFS        fs.FS
 	version     string
 	mux         *http.ServeMux
@@ -69,7 +72,9 @@ func NewServer(cfg *config.Config, cfgPath string, dav *davserver.Manager, uiFS 
 		trashMgr:  trashMgr,
 		linkStore: linkStore,
 		limiter:   limiter,
+		uiHost:    "127.0.0.1",
 		uiPort:    8080,
+		uiUser:    "admin",
 		uiFS:      uiFS,
 		version:   version,
 		mux:       http.NewServeMux(),
@@ -116,6 +121,28 @@ func (s *Server) SetServiceManager(mgr *service.Manager, uiPort int) {
 	s.mu.Unlock()
 }
 
+// SetUIAccess configures Control Panel bind host and optional Basic Auth credentials for headless servers.
+func (s *Server) SetUIAccess(uiHost, uiUser, uiPassword string) error {
+	var hash string
+	if uiPassword != "" {
+		var err error
+		hash, err = config.HashPassword(uiPassword)
+		if err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	if strings.TrimSpace(uiHost) != "" {
+		s.uiHost = strings.TrimSpace(uiHost)
+	}
+	if strings.TrimSpace(uiUser) != "" {
+		s.uiUser = strings.TrimSpace(uiUser)
+	}
+	s.uiPassHash = hash
+	s.mu.Unlock()
+	return nil
+}
+
 func isLoopbackHost(hostport string) bool {
 	if hostport == "" {
 		return true
@@ -129,18 +156,45 @@ func isLoopbackHost(hostport string) bool {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// Prevent DNS rebinding against localhost Control Panel.
-	if !isLoopbackHost(r.Host) {
+	s.mu.RLock()
+	uiHost := s.uiHost
+	uiUser := s.uiUser
+	uiPassHash := s.uiPassHash
+	s.mu.RUnlock()
+
+	localOnly := isLoopbackHost(uiHost)
+	// Prevent DNS rebinding when Control Panel is bound to localhost.
+	if localOnly && !isLoopbackHost(r.Host) {
 		http.Error(w, "Forbidden host header", http.StatusForbidden)
 		return
 	}
 	// Prevent cross-site CSRF from external web pages on mutating API calls.
 	if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete {
 		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-			if u, err := url.Parse(origin); err != nil || !isLoopbackHost(u.Host) {
+			u, err := url.Parse(origin)
+			if err != nil {
 				http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
 				return
 			}
+			if localOnly {
+				if !isLoopbackHost(u.Host) {
+					http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
+					return
+				}
+			} else if !strings.EqualFold(u.Host, r.Host) {
+				http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
+				return
+			}
+		}
+	}
+
+	// Optional Basic Auth for remote headless Control Panel access.
+	if uiPassHash != "" {
+		u, p, ok := r.BasicAuth()
+		if !ok || u != uiUser || !config.CheckPassword(uiPassHash, p) {
+			w.Header().Set("WWW-Authenticate", `Basic realm="EasyDAV Control Panel"`)
+			http.Error(w, "Control Panel authentication required", http.StatusUnauthorized)
+			return
 		}
 	}
 
@@ -1475,6 +1529,7 @@ func (s *Server) handleServiceInstall(w http.ResponseWriter, r *http.Request) {
 	if err := config.Save(s.cfgPath, next); err == nil {
 		s.cfg = next
 	}
+	uiHost := s.uiHost
 	uiPort := s.uiPort
 	svcMgr := s.svc
 	snap := s.cfg.Clone()
@@ -1482,6 +1537,7 @@ func (s *Server) handleServiceInstall(w http.ResponseWriter, r *http.Request) {
 
 	st, err := svcMgr.Install(service.Options{
 		ConfigPath: s.cfgPath,
+		UIHost:     uiHost,
 		UIPort:     uiPort,
 		StartNow:   req.StartNow,
 	})

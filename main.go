@@ -30,7 +30,10 @@ var Version = "1.0.0"
 func main() {
 	updater.CleanupOldBinary()
 
-	uiPortFlag := flag.Int("ui-port", 8080, "Local port for the EasyDAV Control Panel UI (bound to 127.0.0.1)")
+	uiHostFlag := flag.String("ui-host", "127.0.0.1", "Bind address for the EasyDAV Control Panel UI (use 0.0.0.0 for headless LAN servers)")
+	uiPortFlag := flag.Int("ui-port", 8080, "Port for the EasyDAV Control Panel UI")
+	uiUserFlag := flag.String("ui-user", "admin", "Username for Control Panel Basic Auth (when --ui-password or EASYDAV_UI_PASSWORD is set)")
+	uiPassFlag := flag.String("ui-password", "", "Optional password protecting the Control Panel UI (or set EASYDAV_UI_PASSWORD env var)")
 	dirFlag := flag.String("dir", "", "Override shared folder path")
 	portFlag := flag.Int("port", 0, "Override WebDAV server port")
 	hostFlag := flag.String("host", "", "Override WebDAV bind address (e.g. 0.0.0.0 or 127.0.0.1)")
@@ -106,7 +109,7 @@ func main() {
 
 	svcMgr := service.NewManager()
 	if serviceAction != "" {
-		runServiceCommand(svcMgr, serviceAction, cfg, cfgPath, *uiPortFlag)
+		runServiceCommand(svcMgr, serviceAction, cfg, cfgPath, *uiHostFlag, *uiPortFlag)
 		return
 	}
 
@@ -127,13 +130,31 @@ func main() {
 		}
 	}
 
-	ln, actualPort, err := netinfo.FindAvailableListener("127.0.0.1", *uiPortFlag)
+	uiHost := strings.TrimSpace(*uiHostFlag)
+	if uiHost == "" {
+		uiHost = "127.0.0.1"
+	}
+	uiPass := *uiPassFlag
+	if uiPass == "" {
+		uiPass = os.Getenv("EASYDAV_UI_PASSWORD")
+	}
+	if err := adminSrv.SetUIAccess(uiHost, *uiUserFlag, uiPass); err != nil {
+		log.Fatalf("EasyDAV: failed to configure Control Panel access: %v", err)
+	}
+
+	ln, actualPort, err := netinfo.FindAvailableListener(uiHost, *uiPortFlag)
 	if err != nil {
 		log.Fatalf("EasyDAV: failed to start Control Panel listener: %v", err)
 	}
 	adminSrv.SetServiceManager(svcMgr, *uiPortFlag)
 
 	uiURL := fmt.Sprintf("http://127.0.0.1:%d", actualPort)
+	lanUIURL := ""
+	if uiHost == "0.0.0.0" || uiHost == "::" {
+		lanUIURL = fmt.Sprintf("http://%s:%d", netinfo.PreferredLANIP(), actualPort)
+	} else if uiHost != "127.0.0.1" && uiHost != "localhost" {
+		uiURL = fmt.Sprintf("http://%s:%d", uiHost, actualPort)
+	}
 	httpSrv := &http.Server{
 		Handler:           adminSrv,
 		ReadHeaderTimeout: 30 * time.Second,
@@ -159,8 +180,15 @@ func main() {
 
 			args := []string{
 				"--no-browser",
+				"--ui-host", uiHost,
 				"--ui-port", fmt.Sprintf("%d", actualPort),
 				"--config", cfgPath,
+			}
+			if *uiUserFlag != "" && *uiUserFlag != "admin" {
+				args = append(args, "--ui-user", *uiUserFlag)
+			}
+			if *uiPassFlag != "" {
+				args = append(args, "--ui-password", *uiPassFlag)
 			}
 			if wasRunning {
 				args = append(args, "--autostart")
@@ -184,6 +212,9 @@ func main() {
 	fmt.Printf("  EasyDAV %s — Cross-Platform WebDAV UI\n", Version)
 	fmt.Println("==========================================")
 	fmt.Printf("  Control Panel: %s\n", uiURL)
+	if lanUIURL != "" {
+		fmt.Printf("  LAN Panel:     %s\n", lanUIURL)
+	}
 	fmt.Printf("  Config File:   %s\n", cfgPath)
 	fmt.Println("  Press Ctrl+C to stop EasyDAV.")
 	fmt.Println("==========================================")
@@ -308,13 +339,14 @@ func printServiceUsage() {
 	fmt.Println("   or: easydav --service <install|uninstall|status|start|stop|restart>")
 }
 
-func runServiceCommand(mgr *service.Manager, action string, cfg *config.Config, cfgPath string, uiPort int) {
+func runServiceCommand(mgr *service.Manager, action string, cfg *config.Config, cfgPath, uiHost string, uiPort int) {
 	switch strings.ToLower(action) {
 	case "install":
 		cfg.AutoStart = true
 		_ = config.Save(cfgPath, cfg)
 		st, err := mgr.Install(service.Options{
 			ConfigPath: cfgPath,
+			UIHost:     uiHost,
 			UIPort:     uiPort,
 			StartNow:   true,
 		})
@@ -325,7 +357,11 @@ func runServiceCommand(mgr *service.Manager, action string, cfg *config.Config, 
 		if st.ConfigFile != "" {
 			fmt.Printf("  Service file:  %s\n", st.ConfigFile)
 		}
-		fmt.Printf("  Control Panel: http://127.0.0.1:%d\n", uiPort)
+		if uiHost == "0.0.0.0" || uiHost == "::" {
+			fmt.Printf("  Control Panel: http://%s:%d\n", netinfo.PreferredLANIP(), uiPort)
+		} else {
+			fmt.Printf("  Control Panel: http://%s:%d\n", uiHost, uiPort)
+		}
 		fmt.Printf("  Status:        %s\n", st.Detail)
 
 	case "uninstall", "remove":

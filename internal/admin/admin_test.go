@@ -498,3 +498,57 @@ func TestAdminSecurityGuardsAndCADownload(t *testing.T) {
 		t.Fatal("expected PEM certificate from /api/tls/ca.crt")
 	}
 }
+
+func TestAdminRemoteHeadlessAccessAndUIAuth(t *testing.T) {
+	dir := t.TempDir()
+	sharedDir := filepath.Join(dir, "shared")
+	_ = os.MkdirAll(sharedDir, 0o755)
+	cfg := config.Default()
+	cfg.SharedDir = sharedDir
+	assets, err := ui.Assets()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := davserver.NewManager(assets)
+	srv := admin.NewServer(cfg, filepath.Join(dir, "config.json"), mgr, assets, "1.5.0-test")
+	if err := srv.SetUIAccess("0.0.0.0", "media", "panel-secret"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unauthenticated request -> 401
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://192.168.1.200:8090/api/status", nil)
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without UI auth, got %d", rec.Code)
+	}
+
+	// Authenticated remote LAN host -> 200
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "http://192.168.1.200:8090/api/status", nil)
+	req.SetBasicAuth("media", "panel-secret")
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid UI auth on LAN host, got %d", rec.Code)
+	}
+
+	// Cross-origin CSRF still rejected -> 403
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "http://192.168.1.200:8090/api/server/stop", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	req.SetBasicAuth("media", "panel-secret")
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin POST in remote mode, got %d", rec.Code)
+	}
+
+	// Same-origin LAN POST -> 200
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "http://192.168.1.200:8090/api/server/stop", nil)
+	req.Header.Set("Origin", "http://192.168.1.200:8090")
+	req.SetBasicAuth("media", "panel-secret")
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin LAN POST, got %d", rec.Code)
+	}
+}

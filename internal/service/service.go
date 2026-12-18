@@ -17,6 +17,7 @@ import (
 type Options struct {
 	ExecPath   string
 	ConfigPath string
+	UIHost     string
 	UIPort     int
 	StartNow   bool
 }
@@ -103,6 +104,9 @@ func (m *Manager) normalizeOptions(opts Options) (Options, error) {
 // ServiceArgs returns the CLI arguments used when EasyDAV runs as a background service.
 func ServiceArgs(opts Options) []string {
 	args := []string{"--no-browser", "--autostart"}
+	if h := strings.TrimSpace(opts.UIHost); h != "" && h != "127.0.0.1" {
+		args = append(args, "--ui-host", h)
+	}
 	if opts.UIPort > 0 && opts.UIPort != 8080 {
 		args = append(args, "--ui-port", fmt.Sprintf("%d", opts.UIPort))
 	}
